@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import shutil
@@ -64,6 +65,16 @@ def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
 
 
+def _clean_search_title(title: str) -> str:
+    """Strip soundtrack/movie suffixes like '- From \"Kalyug\"' or '(feat. X)' for accurate matching."""
+    t = html.unescape(title or "")
+    t = re.sub(r'\s*[-–—]\s*from\s+["\'“”][^"\'“”]+["\'“”].*$', "", t, flags=re.IGNORECASE)
+    t = re.sub(r'\s*[\(\[]\s*from\s+["\'“”][^"\'“”]+["\'“”]\s*[\)\]]', "", t, flags=re.IGNORECASE)
+    t = re.sub(r'\s*[\(\[]\s*(?:from|original|remaster|feat\.?|ft\.?|version|soundtrack)[^\)\]]*[\)\]]', "", t, flags=re.IGNORECASE)
+    t = re.sub(r'\s*[-–—]\s*(?:remastered|original|radio edit|single version|soundtrack).*$', "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip(" -–—")
+
+
 def _score_candidate(
     track: TrackInfo,
     cand_title: str,
@@ -74,42 +85,52 @@ def _score_candidate(
     if min_duration and cand_dur and cand_dur < min_duration:
         return -999.0
 
-    t_norm = _norm(track.title)
-    a_norm = _norm(track.artists[0] if track.artists else "")
+    ct_clean_raw = html.unescape(cand_title or "")
+    ca_clean_raw = html.unescape(cand_artist or "")
+    t_norm = _norm(_clean_search_title(track.title))
+    ct_norm = _norm(_clean_search_title(ct_clean_raw))
+    ct_full_norm = _norm(ct_clean_raw)
+    ca_norm = _norm(ca_clean_raw)
     t_has_bad_hint = bool(_BAD_TITLE_HINTS.search(track.title))
-    ct_norm = _norm(cand_title)
-    ca_norm = _norm(cand_artist)
 
     score = 0.0
-    if t_norm and t_norm == ct_norm:
+    if t_norm and (t_norm == ct_norm or t_norm == ct_full_norm):
         score += 55
-    elif t_norm and t_norm in ct_norm:
+    elif t_norm and t_norm in ct_full_norm:
         score += 42
     elif t_norm:
         tw = set(t_norm.split())
-        cw = set(ct_norm.split())
+        cw = set(ct_full_norm.split())
         score += (len(tw & cw) / max(len(tw), 1)) * 38
 
-    if a_norm:
-        if a_norm in ct_norm or a_norm in ca_norm:
-            score += 28
+    # Score against ALL track artists (handles composer-first vs singer-first differences!)
+    best_artist_score = 0.0
+    for art in (track.artists[:4] or []):
+        a_norm = _norm(art)
+        if not a_norm:
+            continue
+        if a_norm in ct_full_norm or a_norm in ca_norm:
+            best_artist_score = max(best_artist_score, 30.0)
         else:
             aw = set(a_norm.split())
-            all_w = set((ct_norm + " " + ca_norm).split())
-            score += (len(aw & all_w) / max(len(aw), 1)) * 22
+            all_w = set((ct_full_norm + " " + ca_norm).split())
+            best_artist_score = max(best_artist_score, (len(aw & all_w) / max(len(aw), 1)) * 24.0)
+    score += best_artist_score
 
-    if not t_has_bad_hint and _BAD_TITLE_HINTS.search(cand_title):
+    if not t_has_bad_hint and _BAD_TITLE_HINTS.search(ct_clean_raw):
         score -= 35
+    if not t_has_bad_hint and re.search(r"\b(reprise|lofi|lo-fi|mashup|unplugged|dj\s)\b", ct_clean_raw, re.IGNORECASE):
+        score -= 30
 
     if track.duration and cand_dur:
         diff = abs(track.duration - cand_dur)
         if diff <= 3:
-            score += 25
+            score += 28
         elif diff <= 8:
-            score += 16
+            score += 18
         elif diff <= 15:
             score += 8
-        elif diff <= 30:
+        elif diff <= 35:
             score -= 5
         else:
             score -= 25
@@ -117,57 +138,78 @@ def _score_candidate(
 
 
 def _find_jiosaavn_matches(track: TrackInfo, max_results: int = 2) -> list[tuple[str, float]]:
-    """Search JioSaavn's public API and return top (perma_url, score) full-length studio matches.
+    """Multi-query JioSaavn search returning top (perma_url, score) full-length studio matches.
 
     Also enriches missing publisher/author/lyricist/album/language tags when a strong match is found.
     """
-    artist_hint = track.artists[0] if track.artists else ""
-    query = f"{track.title} {artist_hint}".strip()
-    try:
-        r = requests.get(
-            "https://www.jiosaavn.com/api.php"
-            f"?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0"
-            f"&q={quote_plus(query)}&n=5",
-            headers=HTTP_HEADERS,
-            timeout=10,
-        )
-        if r.status_code != 200:
-            return []
-        results = r.json().get("results") or []
-    except Exception:
-        return []
+    clean_title = _clean_search_title(track.title)
+    queries: list[str] = []
+    if track.artists:
+        queries.append(f"{clean_title} {track.artists[0]}")
+    if len(track.artists) > 1:
+        queries.append(f"{clean_title} {track.artists[1]}")
+    if track.album:
+        clean_alb = _clean_search_title(track.album)
+        if clean_alb:
+            queries.append(f"{clean_title} {clean_alb}")
+    queries.append(clean_title)
 
+    seen_urls: set[str] = set()
     scored: list[tuple[float, str, dict[str, Any]]] = []
-    for item in results:
-        purl = str(item.get("perma_url") or "").strip()
-        if not purl or "/song/" not in purl:
-            continue
-        more = item.get("more_info") or {}
-        cand_title = str(item.get("title") or "").strip()
-        artist_map = more.get("artistMap") or {}
-        artist_names = " ".join(
-            str(a.get("name") or "")
-            for a in (artist_map.get("primary_artists") or artist_map.get("artists") or [])
-        )
-        if not artist_names:
-            artist_names = str(item.get("subtitle") or "")
-        cand_dur = int(more.get("duration") or 0) or None
+    best_sc_so_far = 0.0
 
-        sc = _score_candidate(track, cand_title, artist_names, cand_dur, min_duration=45)
-        if sc >= 52:
-            scored.append((sc, purl, item))
+    for q in dict.fromkeys(queries):
+        if not q.strip():
+            continue
+        try:
+            r = requests.get(
+                "https://www.jiosaavn.com/api.php"
+                f"?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0"
+                f"&q={quote_plus(q)}&n=10",
+                headers=HTTP_HEADERS,
+                timeout=10,
+            )
+            if r.status_code != 200:
+                continue
+            results = r.json().get("results") or []
+        except Exception:
+            continue
+
+        for item in results:
+            purl = str(item.get("perma_url") or "").strip()
+            if not purl or "/song/" not in purl or purl in seen_urls:
+                continue
+            seen_urls.add(purl)
+            more = item.get("more_info") or {}
+            cand_title = html.unescape(str(item.get("title") or "").strip())
+            artist_map = more.get("artistMap") or {}
+            artist_names = html.unescape(" ".join(
+                str(a.get("name") or "")
+                for a in (artist_map.get("primary_artists") or artist_map.get("artists") or [])
+            ))
+            if not artist_names:
+                artist_names = html.unescape(str(item.get("subtitle") or ""))
+            cand_dur = int(more.get("duration") or 0) or None
+
+            sc = _score_candidate(track, cand_title, artist_names, cand_dur, min_duration=45)
+            if sc >= 52:
+                scored.append((sc, purl, item))
+                if sc > best_sc_so_far:
+                    best_sc_so_far = sc
+
+        if best_sc_so_far >= 88:
+            break
 
     scored.sort(key=lambda x: x[0], reverse=True)
     if scored:
-        # Backfill rich metadata from top JioSaavn match without overwriting existing tags
         best_item = scored[0][2]
         more = best_item.get("more_info") or {}
         if not track.publisher and more.get("label"):
-            track.publisher = str(more["label"]).strip()
+            track.publisher = html.unescape(str(more["label"]).strip())
         if not track.copyright and more.get("copyright_text"):
-            track.copyright = str(more["copyright_text"]).strip()
+            track.copyright = html.unescape(str(more["copyright_text"]).strip())
         if not track.album and more.get("album"):
-            track.album = str(more["album"]).strip()
+            track.album = html.unescape(str(more["album"]).strip())
         if not track.language and best_item.get("language"):
             track.language = str(best_item["language"]).title()
         if not track.year and best_item.get("year"):
@@ -175,48 +217,102 @@ def _find_jiosaavn_matches(track: TrackInfo, max_results: int = 2) -> list[tuple
         if not track.release_date and more.get("release_date"):
             track.release_date = str(more["release_date"]).strip()
         if not track.authors and more.get("music"):
-            track.authors = [a.strip() for a in str(more["music"]).split(",") if a.strip()]
+            track.authors = [html.unescape(a.strip()) for a in str(more["music"]).split(",") if a.strip()]
         if not track.lyricists and more.get("lyricist"):
-            track.lyricists = [a.strip() for a in str(more["lyricist"]).split(",") if a.strip()]
+            track.lyricists = [html.unescape(a.strip()) for a in str(more["lyricist"]).split(",") if a.strip()]
         if not track.genre and best_item.get("language"):
             track.genre = f"{str(best_item['language']).title()} Music"
 
     return [(url, sc) for sc, url, _ in scored[:max_results]]
 
 
-def _find_soundcloud_matches(track: TrackInfo, max_results: int = 3) -> list[str]:
-    """Search SoundCloud and skip 30-second Go+ DRM previews."""
-    query = f"{track.title} {track.artists[0] if track.artists else ''}".strip()
-    try:
-        with yt_dlp.YoutubeDL({
-            "quiet": True,
-            "no_warnings": True,
-            "extract_flat": True,
-            "skip_download": True,
-            "socket_timeout": 15,
-        }) as ydl:
-            info = ydl.extract_info(f"scsearch6:{query}", download=False)
-    except Exception:
-        return []
+def _find_dailymotion_matches(track: TrackInfo, max_results: int = 3) -> list[str]:
+    """Search Dailymotion's public REST API for non-DRM full-length song uploads."""
+    clean_title = _clean_search_title(track.title)
+    queries = []
+    if len(track.artists) > 1:
+        queries.append(f"{clean_title} {track.artists[1]}")
+    if track.artists:
+        queries.append(f"{clean_title} {track.artists[0]}")
+    queries.append(f"{clean_title} full song")
 
+    seen: set[str] = set()
     scored: list[tuple[float, str]] = []
-    for entry in (info.get("entries") or []):
-        if not entry:
+    for q in dict.fromkeys(queries):
+        try:
+            r = requests.get(
+                "https://api.dailymotion.com/videos",
+                params={"search": q, "fields": "id,title,duration,url", "limit": 8},
+                headers=HTTP_HEADERS,
+                timeout=10,
+            )
+            if r.status_code != 200:
+                continue
+            items = r.json().get("list") or []
+        except Exception:
             continue
-        url = str(entry.get("url") or entry.get("webpage_url") or "").strip()
-        dur = int(entry.get("duration") or 0) or None
-        # Skip 30-second SoundCloud Go+ DRM preview clips
-        if not url or (dur is not None and dur <= 40):
+
+        for item in items:
+            url = str(item.get("url") or "").strip()
+            dur = int(item.get("duration") or 0) or None
+            if not url or url in seen or (dur is not None and (dur < 60 or dur > 660)):
+                continue
+            seen.add(url)
+            sc = _score_candidate(track, str(item.get("title") or ""), "", dur, min_duration=60)
+            if sc >= 38:
+                scored.append((sc, url))
+        if scored and max(s for s, _ in scored) >= 75:
+            break
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [url for _, url in scored[:max_results]]
+
+
+def _find_soundcloud_matches(track: TrackInfo, max_results: int = 4) -> list[str]:
+    """Search SoundCloud across cleaned title + artists and skip 30-second Go+ DRM previews."""
+    clean_title = _clean_search_title(track.title)
+    queries = []
+    if len(track.artists) > 1:
+        queries.append(f"{clean_title} {track.artists[1]}")
+    if track.artists:
+        queries.append(f"{clean_title} {track.artists[0]}")
+    queries.append(clean_title)
+
+    seen: set[str] = set()
+    scored: list[tuple[float, str]] = []
+    for q in dict.fromkeys(queries):
+        try:
+            with yt_dlp.YoutubeDL({
+                "quiet": True,
+                "no_warnings": True,
+                "extract_flat": True,
+                "skip_download": True,
+                "socket_timeout": 15,
+            }) as ydl:
+                info = ydl.extract_info(f"scsearch8:{q}", download=False)
+        except Exception:
             continue
-        sc = _score_candidate(
-            track,
-            str(entry.get("title") or ""),
-            str(entry.get("uploader") or ""),
-            dur,
-            min_duration=41,
-        )
-        if sc >= 35:
-            scored.append((sc, url))
+
+        for entry in (info.get("entries") or []):
+            if not entry:
+                continue
+            url = str(entry.get("url") or entry.get("webpage_url") or "").strip()
+            dur = int(entry.get("duration") or 0) or None
+            # Skip 30-second SoundCloud Go+ DRM preview clips
+            if not url or url in seen or (dur is not None and dur <= 45):
+                continue
+            seen.add(url)
+            sc = _score_candidate(
+                track,
+                str(entry.get("title") or ""),
+                str(entry.get("uploader") or ""),
+                dur,
+                min_duration=46,
+            )
+            if sc >= 35:
+                scored.append((sc, url))
+        if scored and max(s for s, _ in scored) >= 75:
+            break
 
     scored.sort(key=lambda x: x[0], reverse=True)
     return [url for _, url in scored[:max_results]]
@@ -547,7 +643,24 @@ def download_single_track(
     yt_bot_blocked = False
     added_late_fallbacks = False
 
+    def _append_late_fallbacks() -> None:
+        nonlocal added_late_fallbacks
+        if added_late_fallbacks:
+            return
+        added_late_fallbacks = True
+        # Full-length non-DRM SoundCloud uploads first (fast, skips 30s Go+ DRM previews)
+        sc_matches = _find_soundcloud_matches(track, max_results=4)
+        for s_i, sc_url in enumerate(sc_matches):
+            attempts.append((f"SoundCloud non-DRM match #{s_i + 1}", sc_url, {"format": "bestaudio/best"}))
+        # Dailymotion REST API fallback (tried only if SoundCloud also misses)
+        dm_matches = _find_dailymotion_matches(track, max_results=2)
+        for d_i, dm_url in enumerate(dm_matches):
+            attempts.append((f"Dailymotion studio match #{d_i + 1}", dm_url, {"format": "bestaudio/best"}))
+
     try:
+        if not attempts:
+            _append_late_fallbacks()
+
         idx = 0
         while idx < len(attempts):
             if cancel_event and cancel_event.is_set():
@@ -559,6 +672,8 @@ def download_single_track(
 
             is_yt_attempt = "youtube.com" in target_url or "youtu.be" in target_url
             if is_yt_attempt and yt_bot_blocked:
+                if idx == len(attempts):
+                    _append_late_fallbacks()
                 continue
 
             if idx > 1:
@@ -585,13 +700,8 @@ def download_single_track(
                     yt_bot_blocked = True
 
             # Only query extra fallback search engines if primary sources all failed
-            if idx == len(attempts) and not added_late_fallbacks:
-                added_late_fallbacks = True
-                sc_matches = _find_soundcloud_matches(track, max_results=3)
-                for s_i, sc_url in enumerate(sc_matches):
-                    attempts.append((f"SoundCloud non-DRM match #{s_i + 1}", sc_url, {"format": "bestaudio/best"}))
-                dm_query = f"dmsearch2:{track.title} {track.artists[0] if track.artists else ''}".strip()
-                attempts.append(("Dailymotion fallback", dm_query, {"format": "bestaudio/best"}))
+            if idx == len(attempts):
+                _append_late_fallbacks()
 
         if not temp_audio:
             raise RuntimeError(
