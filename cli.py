@@ -153,7 +153,7 @@ def run_cli(argv: list[str] | None = None) -> None:
     p_dl.add_argument("--m3u", action="store_true", help="Generate .m3u playlist file")
     p_dl.add_argument("--json-sidecar", action="store_true", help="Save .json metadata alongside song")
     p_dl.add_argument("--save-cover", action="store_true", help="Save .jpg cover art alongside song")
-    p_dl.add_argument("--concurrency", type=int, default=2, help="Parallel downloads for playlists (1-10)")
+    p_dl.add_argument("--concurrency", type=int, default=5, help="Parallel downloads for playlists (1-50)")
     p_dl.set_defaults(func=cmd_download)
 
     p_info = sub.add_parser("info", help="Inspect embedded metadata tags in a downloaded song")
