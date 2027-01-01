@@ -416,42 +416,62 @@
     document.querySelectorAll(".track-check").forEach((c) => (c.checked = false));
   });
 
+  let downloadSubmitting = false;
   async function startDownload(usePreviewSelection = false) {
+    if (downloadSubmitting) return;
     const url = $("urlInput").value.trim();
     if (!url) return showToast("Please paste a song or playlist link first.");
 
-    let selectedDir = state.downloadDir || null;
-    if (!state.isCloud && $("optAskLocation").checked) {
-      const label = usePreviewSelection && state.preview?.title ? `"${state.preview.title}"` : "this download";
-      const picked = await promptChooseFolder(
-        "Choose Where to Save",
-        `Select a local folder to save ${label}`
-      );
-      if (!picked) {
-        showToast("Download cancelled — no save folder chosen.");
-        return;
+    downloadSubmitting = true;
+    const dlBtn = $("downloadBtn");
+    const selBtn = $("downloadSelectedBtn");
+    if (dlBtn) dlBtn.disabled = true;
+    if (selBtn) selBtn.disabled = true;
+
+    try {
+      let selectedDir = state.downloadDir || null;
+      if (!state.isCloud && $("optAskLocation").checked) {
+        const label = usePreviewSelection && state.preview?.title ? `"${state.preview.title}"` : "this download";
+        const picked = await promptChooseFolder(
+          "Choose Where to Save",
+          `Select a local folder to save ${label}`
+        );
+        if (!picked) {
+          showToast("Download cancelled — no save folder chosen.");
+          return;
+        }
+        selectedDir = picked;
       }
-      selectedDir = picked;
-    }
 
-    const body = { url, output_dir: selectedDir, ...collectOptions() };
-    if (usePreviewSelection && state.preview) {
-      const selected = Array.from(document.querySelectorAll(".track-check:checked")).map((c) =>
-        parseInt(c.dataset.idx, 10)
-      );
-      if (!selected.length) return showToast("Select at least one track to download.");
-      body.preview_id = state.preview.preview_id;
-      body.selected_indices = selected;
-    }
+      const body = { url, output_dir: selectedDir, ...collectOptions() };
+      if (usePreviewSelection && state.preview) {
+        const selected = Array.from(document.querySelectorAll(".track-check:checked")).map((c) =>
+          parseInt(c.dataset.idx, 10)
+        );
+        if (!selected.length) return showToast("Select at least one track to download.");
+        body.preview_id = state.preview.preview_id;
+        body.selected_indices = selected;
+      }
 
-    const res = await fetch("/api/download", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const data = await res.json();
-    if (!res.ok) return showToast(data.detail || "Could not start download.");
-    showToast(state.isCloud ? "Processing on server — click 'Save ↓' when each song finishes!" : `Download started! Saving to ${selectedDir || "selected folder"}`);
+      const res = await fetch("/api/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) return showToast(data.detail || "Could not start download.");
+      if (data.status === "already_running") {
+        showToast("Already downloading in your queue!");
+      } else {
+        showToast(state.isCloud ? "Processing on server — click 'Save ↓' when each song finishes!" : `Download started! Saving to ${selectedDir || "selected folder"}`);
+      }
+    } finally {
+      setTimeout(() => {
+        downloadSubmitting = false;
+        if (dlBtn) dlBtn.disabled = false;
+        if (selBtn) selBtn.disabled = false;
+      }, 600);
+    }
   }
 
   $("downloadBtn").addEventListener("click", () => startDownload(false));

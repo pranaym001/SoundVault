@@ -295,6 +295,21 @@ async def api_resolve(req: ResolveRequest) -> dict[str, Any]:
 
 @app.post("/api/download")
 async def api_download(req: DownloadRequest) -> dict[str, Any]:
+    clean_url = req.url.strip()
+    fmt_key = req.audio_format.upper()
+    qual_key = str(req.quality)
+
+    # Deduplicate: if the exact same URL/format/quality is already queued or running, reuse it
+    with _LOCK:
+        for existing_id, existing_job in _JOBS.items():
+            if (
+                existing_job.get("status") in ("queued", "running")
+                and (existing_job.get("url") or "").strip() == clean_url
+                and existing_job.get("format") == fmt_key
+                and str(existing_job.get("quality")) == qual_key
+            ):
+                return {"job_id": existing_id, "status": "already_running"}
+
     job_id = uuid.uuid4().hex[:10]
     cancel_event = threading.Event()
 
