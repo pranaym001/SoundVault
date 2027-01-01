@@ -193,6 +193,11 @@ async def serve_index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+async def serve_favicon() -> FileResponse:
+    return FileResponse(STATIC_DIR / "pm-favicon.png", media_type="image/png")
+
+
 @app.get("/api/config")
 async def api_config() -> dict[str, Any]:
     active_dir = _active_download_dir()
