@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -583,11 +584,11 @@ def _attempt_download(
         "noplaylist": True,
         "progress_hooks": [ydl_hook],
         "postprocessors": [pp_entry],
-        "retries": 5,
-        "fragment_retries": 5,
-        "extractor_retries": 3,
+        "retries": 3 if IS_CLOUD else 5,
+        "fragment_retries": 3 if IS_CLOUD else 5,
+        "extractor_retries": 2 if IS_CLOUD else 3,
         "concurrent_fragment_downloads": 4,
-        "socket_timeout": 25,
+        "socket_timeout": 18 if IS_CLOUD else 25,
     }
     ydl_opts.update(extra_opts)
     if postprocessor_args:
@@ -835,11 +836,22 @@ def download_single_track(
             save_cover_file=False,
         )
 
-        # Move to final location in chosen save directory
+        # Move to final location in chosen save directory atomically (avoids unlink/read 404 races)
         target_dir.mkdir(parents=True, exist_ok=True)
-        if final_path.exists():
-            final_path.unlink()
-        shutil.move(str(temp_audio), str(final_path))
+        try:
+            os.replace(str(temp_audio), str(final_path))
+        except OSError:
+            # Cross-device fallback: copy into a unique temp file in target_dir, then atomically replace
+            staged = target_dir / f".{uuid.uuid4().hex}.tmp"
+            try:
+                shutil.copy2(str(temp_audio), str(staged))
+                os.replace(str(staged), str(final_path))
+            finally:
+                if staged.exists():
+                    try:
+                        staged.unlink()
+                    except Exception:
+                        pass
 
         if options.save_cover_file and track.cover_url:
             try:

@@ -250,9 +250,150 @@
   // Client-side local folder handle (used in cloud/Vercel mode via File System Access API)
   const savedAutoDownloads = new Set();
   const savedTrackStates = {}; // trackKey -> "saving" | "saved" | "failed"
+  const clientJobBlobs = new Map(); // jobId -> Map<trackIndex, { filename, blob, url }>
+  const clientJobSavedFiles = new Map(); // jobId -> { dirHandle, folderName }
 
   function _trackSaveKey(jobId, trackIndex) {
     return `${jobId || ""}:${trackIndex}`;
+  }
+
+  function _cleanupClientJobBlobs(jobId) {
+    const map = clientJobBlobs.get(jobId);
+    if (!map) return;
+    for (const entry of map.values()) {
+      if (entry.url) {
+        try { URL.revokeObjectURL(entry.url); } catch (_) {}
+      }
+    }
+    clientJobBlobs.delete(jobId);
+  }
+
+  function _buildExpectedFilename(track, audioFormat) {
+    const ext = String(audioFormat || "mp3").toLowerCase();
+    const artists = Array.isArray(track?.artists) ? track.artists.filter(Boolean) : [];
+    const artistDisplay = artists.join(", ").trim();
+    const base = artistDisplay && artistDisplay.toLowerCase() !== "unknown artist"
+      ? `${track.title || "Untitled"} - ${artistDisplay}`
+      : (track.title || "Untitled");
+    let stem = String(base)
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, " ")
+      .replace(/\s+/g, " ")
+      .replace(/^[.\s]+|[.\s]+$/g, "");
+    if (!stem) stem = "Untitled";
+    stem = stem.slice(0, 140).replace(/[.\s]+$/g, "");
+    return _sanitizeBrowserFilename(`${stem}.${ext}`);
+  }
+
+  function _decodeHeader(headers, name, fallback = "") {
+    const raw = headers.get(name);
+    if (!raw) return fallback;
+    try {
+      return decodeURIComponent(raw);
+    } catch (_) {
+      return raw;
+    }
+  }
+
+  // Zero-dependency UTF-8 ZIP (STORE) builder for cloud playlists without direct folder handle
+  const _CRC32_TABLE = (() => {
+    const table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let j = 0; j < 8; j++) {
+        c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      }
+      table[i] = c >>> 0;
+    }
+    return table;
+  })();
+
+  function _crc32(bytes) {
+    let crc = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) {
+      crc = _CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+
+  async function _buildClientZipBlob(entries) {
+    const encoder = new TextEncoder();
+    const parts = [];
+    const centralParts = [];
+    let offset = 0;
+    const usedNames = new Set();
+
+    for (const item of entries) {
+      let name = _sanitizeBrowserFilename(item.filename || "song.mp3");
+      if (usedNames.has(name.toLowerCase())) {
+        const dot = name.lastIndexOf(".");
+        const stem = dot > 0 ? name.slice(0, dot) : name;
+        const ext = dot > 0 ? name.slice(dot) : "";
+        let n = 2;
+        while (usedNames.has(`${stem} (${n})${ext}`.toLowerCase())) n++;
+        name = `${stem} (${n})${ext}`;
+      }
+      usedNames.add(name.toLowerCase());
+
+      const nameBytes = encoder.encode(name);
+      const dataBuf = new Uint8Array(await item.blob.arrayBuffer());
+      const crc = _crc32(dataBuf);
+      const size = dataBuf.byteLength;
+
+      const localHeader = new ArrayBuffer(30);
+      const lv = new DataView(localHeader);
+      lv.setUint32(0, 0x04034b50, true);
+      lv.setUint16(4, 20, true);
+      lv.setUint16(6, 0x0800, true); // UTF-8 filename flag
+      lv.setUint16(8, 0, true);      // STORE
+      lv.setUint16(10, 0, true);
+      lv.setUint16(12, 0x21, true);  // 1980-01-01
+      lv.setUint32(14, crc, true);
+      lv.setUint32(18, size, true);
+      lv.setUint32(22, size, true);
+      lv.setUint16(26, nameBytes.byteLength, true);
+      lv.setUint16(28, 0, true);
+
+      parts.push(localHeader, nameBytes, dataBuf);
+
+      const centralHeader = new ArrayBuffer(46);
+      const cv = new DataView(centralHeader);
+      cv.setUint32(0, 0x02014b50, true);
+      cv.setUint16(4, 20, true);
+      cv.setUint16(6, 20, true);
+      cv.setUint16(8, 0x0800, true);
+      cv.setUint16(10, 0, true);
+      cv.setUint16(12, 0, true);
+      cv.setUint16(14, 0x21, true);
+      cv.setUint32(16, crc, true);
+      cv.setUint32(20, size, true);
+      cv.setUint32(24, size, true);
+      cv.setUint16(28, nameBytes.byteLength, true);
+      cv.setUint16(30, 0, true);
+      cv.setUint16(32, 0, true);
+      cv.setUint16(34, 0, true);
+      cv.setUint16(36, 0, true);
+      cv.setUint32(38, 0, true);
+      cv.setUint32(42, offset, true);
+
+      centralParts.push(centralHeader, nameBytes);
+      offset += 30 + nameBytes.byteLength + size;
+    }
+
+    let centralSize = 0;
+    for (const p of centralParts) centralSize += p.byteLength;
+
+    const eocd = new ArrayBuffer(22);
+    const ev = new DataView(eocd);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(4, 0, true);
+    ev.setUint16(6, 0, true);
+    ev.setUint16(8, entries.length, true);
+    ev.setUint16(10, entries.length, true);
+    ev.setUint32(12, centralSize, true);
+    ev.setUint32(16, offset, true);
+    ev.setUint16(20, 0, true);
+
+    return new Blob([...parts, ...centralParts, eocd], { type: "application/zip" });
   }
 
   async function pickBrowserFolderHandle() {
@@ -618,7 +759,37 @@
         selectedDir = picked;
       }
 
-      const body = { url, output_dir: selectedDir, ...collectOptions() };
+      const opts = collectOptions();
+      if (state.isCloud) {
+        let playlistInfo = null;
+        let tracks = [];
+        if (usePreviewSelection && state.preview) {
+          const selected = Array.from(document.querySelectorAll(".track-check:checked")).map((c) =>
+            parseInt(c.dataset.idx, 10)
+          );
+          if (!selected.length) return showToast("Select at least one track to download.");
+          playlistInfo = state.preview;
+          tracks = selected.map((idx) => state.preview.tracks[idx]).filter(Boolean);
+        } else {
+          showToast("Analyzing link...");
+          const res = await fetch("/api/resolve", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url }),
+          });
+          const data = await res.json();
+          if (!res.ok) return showToast(data.detail || "Failed to analyze link.");
+          playlistInfo = data;
+          tracks = Array.isArray(data.tracks) ? data.tracks : [];
+        }
+
+        if (!tracks.length) return showToast("No tracks found to download.");
+
+        await startClientManagedCloudJob(url, playlistInfo, tracks, opts);
+        return;
+      }
+
+      const body = { url, output_dir: selectedDir, ...opts };
       if (usePreviewSelection && state.preview) {
         const selected = Array.from(document.querySelectorAll(".track-check:checked")).map((c) =>
           parseInt(c.dataset.idx, 10)
@@ -681,6 +852,383 @@
     }
   }
 
+  // Stateless browser-orchestrated cloud queue: each song is one independent HTTP request to /api/track/download
+  // Eliminates cross-container HTTP 404s, ~300s playlist timeouts, and /tmp disk exhaustion on Vercel.
+  function _recountJob(job) {
+    const vals = Object.values(job.tracks || {});
+    job.completed = vals.filter((t) => t.stage === "completed").length;
+    job.skipped = vals.filter((t) => t.stage === "skipped").length;
+    job.failed = vals.filter((t) => t.stage === "error").length;
+  }
+
+  async function _getTargetDirHandleForJob(job, playlistTitle, isPlaylist) {
+    const baseHandle = state.localDirHandle;
+    if (!baseHandle) return null;
+    if (job._options?.playlist_subfolder && isPlaylist) {
+      const folderName = _sanitizeBrowserFilename(playlistTitle || "Playlist").slice(0, 80).replace(/[.\s]+$/g, "") || "Playlist";
+      try {
+        const sub = await baseHandle.getDirectoryHandle(folderName, { create: true });
+        return { handle: sub, name: folderName };
+      } catch (_) {
+        return { handle: baseHandle, name: baseHandle.name || "Folder" };
+      }
+    }
+    return { handle: baseHandle, name: baseHandle.name || "Folder" };
+  }
+
+  async function _checkFileExistsInHandle(dirHandle, filename) {
+    if (!dirHandle || !filename) return false;
+    try {
+      const fh = await dirHandle.getFileHandle(filename, { create: false });
+      const file = await fh.getFile();
+      return file && file.size > 10000;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function _runClientJobIndices(job, indices) {
+    if (!indices.length) return;
+    const opts = job._options || {};
+    const workers = Math.max(1, Math.min(Number(opts.concurrency || 5), 5));
+    const targetInfo = clientJobSavedFiles.get(job.job_id) || await _getTargetDirHandleForJob(
+      job,
+      job.title,
+      job.total > 1
+    );
+    if (targetInfo) clientJobSavedFiles.set(job.job_id, targetInfo);
+
+    job.status = "running";
+    job.error = null;
+    job._cancelRequested = false;
+    if (!job._controllers) job._controllers = new Set();
+
+    for (const idx of indices) {
+      const t = job._tracksRaw[idx];
+      if (!t) continue;
+      delete savedTrackStates[_trackSaveKey(job.job_id, idx)];
+      job.tracks[String(idx)] = {
+        job_id: job.job_id,
+        track_index: idx,
+        track_total: job.total,
+        title: t.title || "Track",
+        artist: t.artist_display || (Array.isArray(t.artists) ? t.artists.join(", ") : ""),
+        platform: t.platform || job.platform,
+        stage: "queued",
+        percent: 0,
+        message: "Waiting in queue...",
+      };
+    }
+    _recountJob(job);
+    renderJobs();
+    syncBackgroundGuards();
+
+    let cursor = 0;
+
+    async function processOne(idx) {
+      const t = job._tracksRaw[idx];
+      const tKey = _trackSaveKey(job.job_id, idx);
+      const trackEntry = job.tracks[String(idx)];
+      if (!t || !trackEntry) return;
+
+      if (job._cancelRequested) {
+        trackEntry.stage = "cancelled";
+        trackEntry.percent = 0;
+        trackEntry.message = "Cancelled";
+        return;
+      }
+
+      const expectedFilename = _buildExpectedFilename(t, opts.audio_format);
+      if (targetInfo?.handle && opts.skip_existing) {
+        const exists = await _checkFileExistsInHandle(targetInfo.handle, expectedFilename);
+        if (exists) {
+          trackEntry.stage = "skipped";
+          trackEntry.percent = 100;
+          trackEntry.filename = expectedFilename;
+          trackEntry.message = `Already exists in "${targetInfo.name}": ${expectedFilename}`;
+          savedTrackStates[tKey] = "saved";
+          _recountJob(job);
+          scheduleRenderJobs();
+          syncBackgroundGuards();
+          return;
+        }
+      }
+
+      const maxAttempts = 3;
+      let lastErr = null;
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (job._cancelRequested) {
+          trackEntry.stage = "cancelled";
+          trackEntry.percent = 0;
+          trackEntry.message = "Cancelled";
+          _recountJob(job);
+          scheduleRenderJobs();
+          return;
+        }
+
+        const ctrl = new AbortController();
+        job._controllers.add(ctrl);
+        trackEntry.stage = "downloading";
+        trackEntry.percent = attempt === 1 ? 35 : 25;
+        trackEntry.message = attempt === 1
+          ? "Fetching studio audio & embedding metadata..."
+          : `Retrying (${attempt}/${maxAttempts}) after transient error...`;
+        scheduleRenderJobs();
+
+        try {
+          const resp = await fetch("/api/track/download", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              track: t,
+              audio_format: opts.audio_format,
+              quality: opts.quality,
+              sample_rate: opts.sample_rate,
+              enrich_metadata: opts.enrich_metadata,
+              embed_cover: opts.embed_cover,
+              embed_lyrics: opts.embed_lyrics,
+              normalize_audio: opts.normalize_audio,
+            }),
+            signal: ctrl.signal,
+            cache: "no-store",
+          });
+
+          if (!resp.ok) {
+            let detail = `HTTP ${resp.status}`;
+            try {
+              const errJson = await resp.json();
+              if (errJson?.detail) detail = String(errJson.detail);
+            } catch (_) {}
+            const err = new Error(detail);
+            err.httpStatus = resp.status;
+            throw err;
+          }
+
+          const filename = _sanitizeBrowserFilename(_decodeHeader(resp.headers, "X-SV-Filename", expectedFilename));
+          const sizeMb = parseFloat(_decodeHeader(resp.headers, "X-SV-Size-MB", "0")) || 0;
+          const genre = _decodeHeader(resp.headers, "X-SV-Genre", t.genre || "");
+          const publisher = _decodeHeader(resp.headers, "X-SV-Publisher", t.publisher || "");
+          const author = _decodeHeader(resp.headers, "X-SV-Author", t.author_display || "");
+          const coverUrl = _decodeHeader(resp.headers, "X-SV-Cover-Url", t.cover_url || "");
+
+          trackEntry.stage = "tagging";
+          trackEntry.percent = 85;
+          trackEntry.message = "Receiving audio file...";
+          scheduleRenderJobs();
+
+          const blob = await resp.blob();
+          if (!blob || blob.size === 0) throw new Error("Empty audio file received");
+
+          const finalSizeMb = sizeMb || Math.round((blob.size / (1024 * 1024)) * 100) / 100;
+          trackEntry.filename = filename;
+          trackEntry.size_mb = finalSizeMb;
+          trackEntry.genre = genre;
+          trackEntry.publisher = publisher;
+          trackEntry.author = author;
+          trackEntry.cover_url = coverUrl;
+
+          if (targetInfo?.handle) {
+            savedTrackStates[tKey] = "saving";
+            trackEntry.message = `Saving to "${targetInfo.name}"...`;
+            scheduleRenderJobs();
+
+            try {
+              await new Promise((resolve, reject) => {
+                localWriteQueue = localWriteQueue.then(async () => {
+                  try {
+                    await _writeBlobToDirHandle(targetInfo.handle, filename, blob, 3);
+                    resolve();
+                  } catch (writeErr) {
+                    reject(writeErr);
+                  }
+                });
+              });
+
+              savedTrackStates[tKey] = "saved";
+              trackEntry.stage = "completed";
+              trackEntry.percent = 100;
+              trackEntry.message = `Saved ${filename} (${finalSizeMb} MB)`;
+            } catch (writeErr) {
+              // Keep the already-downloaded blob so the user can click Save ↓ without re-downloading
+              let jobBlobMap = clientJobBlobs.get(job.job_id);
+              if (!jobBlobMap) {
+                jobBlobMap = new Map();
+                clientJobBlobs.set(job.job_id, jobBlobMap);
+              }
+              const prevBlob = jobBlobMap.get(idx);
+              if (prevBlob?.url) {
+                try { URL.revokeObjectURL(prevBlob.url); } catch (_) {}
+              }
+              const blobUrl = URL.createObjectURL(blob);
+              jobBlobMap.set(idx, { filename, blob, url: blobUrl });
+              trackEntry._blobUrl = blobUrl;
+
+              savedTrackStates[tKey] = "failed";
+              trackEntry.stage = "error";
+              trackEntry.percent = 100;
+              trackEntry.message = `Downloaded but could not write to "${targetInfo.name}" (${writeErr?.message || writeErr?.name || "write error"}) — click Save ↓.`;
+              _recountJob(job);
+              scheduleRenderJobs();
+              syncBackgroundGuards();
+              return;
+            }
+          } else {
+            let jobBlobMap = clientJobBlobs.get(job.job_id);
+            if (!jobBlobMap) {
+              jobBlobMap = new Map();
+              clientJobBlobs.set(job.job_id, jobBlobMap);
+            }
+            const prevBlob = jobBlobMap.get(idx);
+            if (prevBlob?.url) {
+              try { URL.revokeObjectURL(prevBlob.url); } catch (_) {}
+            }
+            const blobUrl = URL.createObjectURL(blob);
+            jobBlobMap.set(idx, { filename, blob, url: blobUrl });
+            trackEntry._blobUrl = blobUrl;
+
+            savedTrackStates[tKey] = "saved";
+            trackEntry.stage = "completed";
+            trackEntry.percent = 100;
+            trackEntry.message = `Ready: ${filename} (${finalSizeMb} MB)`;
+
+            if (job.total <= 1) {
+              const a = document.createElement("a");
+              a.href = blobUrl;
+              a.download = filename;
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+            }
+          }
+
+          _recountJob(job);
+          scheduleRenderJobs();
+          syncBackgroundGuards();
+          return;
+        } catch (err) {
+          lastErr = err;
+          if (job._cancelRequested || err?.name === "AbortError") {
+            trackEntry.stage = "cancelled";
+            trackEntry.percent = 0;
+            trackEntry.message = "Cancelled";
+            _recountJob(job);
+            scheduleRenderJobs();
+            return;
+          }
+          const msg = String(err?.message || err || "");
+          const isPermanent = /no playable non-drm audio source/i.test(msg);
+          if (isPermanent || attempt >= maxAttempts) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, attempt === 1 ? 1200 : 2800));
+        } finally {
+          job._controllers.delete(ctrl);
+        }
+      }
+
+      savedTrackStates[tKey] = "failed";
+      trackEntry.stage = "error";
+      trackEntry.percent = 0;
+      trackEntry.message = `Failed: ${lastErr?.message || "Download error"}`;
+      _recountJob(job);
+      scheduleRenderJobs();
+      syncBackgroundGuards();
+    }
+
+    async function workerLoop() {
+      while (!job._cancelRequested) {
+        const pos = cursor++;
+        if (pos >= indices.length) break;
+        await processOne(indices[pos]);
+      }
+    }
+
+    const pool = [];
+    const poolCount = Math.min(workers, indices.length);
+    for (let w = 0; w < poolCount; w++) {
+      pool.push(workerLoop());
+    }
+    await Promise.all(pool);
+
+    job.status = job._cancelRequested ? "cancelled" : "done";
+    _recountJob(job);
+    renderJobs();
+    syncBackgroundGuards();
+
+    if (job.status === "done") {
+      if (targetInfo?.handle) {
+        showToast(`Finished "${job.title}": ${job.completed} saved${job.skipped ? `, ${job.skipped} skipped` : ""}${job.failed ? `, ${job.failed} failed` : ""}`);
+      } else if (job.total > 1 && (job.completed || 0) > 0) {
+        showToast(`Finished "${job.title}"! Click "Download All (.ZIP)" to save all songs.`);
+      }
+    }
+  }
+
+  async function startClientManagedCloudJob(url, playlistInfo, tracks, opts) {
+    const fmtKey = String(opts.audio_format || "mp3").toUpperCase();
+    const qualKey = String(opts.quality || "320");
+
+    // Deduplicate identical active cloud jobs
+    for (const existing of Object.values(state.jobs)) {
+      if (
+        existing._clientManaged &&
+        (existing.status === "queued" || existing.status === "running") &&
+        (existing.url || "").trim() === url.trim() &&
+        existing.format === fmtKey &&
+        String(existing.quality) === qualKey
+      ) {
+        showToast("Already downloading in your queue!");
+        return;
+      }
+    }
+
+    const jobId = `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const job = {
+      job_id: jobId,
+      url,
+      platform: playlistInfo?.platform || "generic",
+      title: playlistInfo?.title || url,
+      format: fmtKey,
+      quality: qualKey,
+      status: "running",
+      tracks: {},
+      total: tracks.length,
+      completed: 0,
+      skipped: 0,
+      failed: 0,
+      error: null,
+      _seq: seqCounter++,
+      _clientManaged: true,
+      _tracksRaw: tracks,
+      _options: opts,
+      _cancelRequested: false,
+      _controllers: new Set(),
+    };
+    state.jobs[jobId] = job;
+
+    const targetInfo = await _getTargetDirHandleForJob(job, job.title, tracks.length > 1);
+    if (targetInfo) clientJobSavedFiles.set(jobId, targetInfo);
+
+    if (targetInfo?.handle) {
+      const cloudNote = opts.concurrency > 5 ? " (Cloud runs 5 at a time for stability.)" : "";
+      showToast(`Saving directly into "${targetInfo.name}"!${cloudNote}`);
+    } else if (tracks.length > 1) {
+      showToast("Direct folder access unavailable — use 'Download All (.ZIP)' once finished!");
+    } else {
+      showToast("Download started!");
+    }
+
+    const allIndices = tracks.map((_, i) => i);
+    // Run asynchronously so startDownload() finishes & unlocks buttons cleanly
+    _runClientJobIndices(job, allIndices).catch((err) => {
+      job.status = "error";
+      job.error = err?.message || String(err);
+      renderJobs();
+      syncBackgroundGuards();
+    });
+  }
+
   $("downloadBtn").addEventListener("click", () => startDownload(false));
   $("downloadSelectedBtn").addEventListener("click", () => startDownload(true));
   $("urlInput").addEventListener("keydown", (e) => {
@@ -688,15 +1236,19 @@
   });
 
   $("clearJobsBtn").addEventListener("click", async () => {
-    await fetch("/api/jobs/completed", { method: "DELETE" }).catch(() => {});
+    if (!state.isCloud) {
+      await fetch("/api/jobs/completed", { method: "DELETE" }).catch(() => {});
+    }
     for (const [jid, j] of Object.entries(state.jobs)) {
       if (j.status !== "queued" && j.status !== "running") {
+        _cleanupClientJobBlobs(jid);
+        clientJobSavedFiles.delete(jid);
         delete state.jobs[jid];
       }
     }
     renderJobs();
     syncBackgroundGuards();
-    await loadJobs(true, false);
+    if (!state.isCloud) await loadJobs(true, false);
   });
 
   // Background-tab resilience: live tab title, Web Lock, periodic sync & auto-save catch-up
@@ -800,6 +1352,7 @@
 
   // Live jobs via SSE + resilient sync (merges instead of wiping active cards on cloud containers)
   async function loadJobs(preserveSeq = false, replace = false) {
+    if (state.isCloud) return;
     try {
       const r = await fetch("/api/jobs");
       if (!r.ok) return;
@@ -807,6 +1360,9 @@
       const jobsList = Array.isArray(d.jobs) ? d.jobs : [];
       if (replace) {
         const next = {};
+        for (const [jid, prev] of Object.entries(state.jobs)) {
+          if (prev._clientManaged) next[jid] = prev;
+        }
         for (const j of jobsList) {
           j._seq = preserveSeq && state.jobs[j.job_id]?._seq ? state.jobs[j.job_id]._seq : seqCounter++;
           next[j.job_id] = j;
@@ -815,6 +1371,7 @@
       } else {
         for (const j of jobsList) {
           const prev = state.jobs[j.job_id];
+          if (prev?._clientManaged) continue;
           if (!prev) j._seq = seqCounter++;
           state.jobs[j.job_id] = prev ? mergeJobState(prev, j) : j;
           if (preserveSeq) processCompletedTracksForAutoSave(state.jobs[j.job_id]);
@@ -827,12 +1384,12 @@
 
   // Keep syncing every 4s while any job is active (works even if SSE drops in background tabs)
   setInterval(() => {
-    if (hasActiveJobs()) loadJobs(true);
+    if (!state.isCloud && hasActiveJobs()) loadJobs(true);
   }, 4000);
 
   // Immediately catch up & reconnect SSE when user switches back to the tab
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
+    if (!state.isCloud && document.visibilityState === "visible") {
       loadJobs(true);
       if (!activeEventSource || activeEventSource.readyState === EventSource.CLOSED) {
         connectSSE();
@@ -840,7 +1397,7 @@
     }
   });
   window.addEventListener("focus", () => {
-    if (hasActiveJobs()) loadJobs(true);
+    if (!state.isCloud && hasActiveJobs()) loadJobs(true);
   });
 
   // Warn before accidentally closing a tab mid-download
@@ -877,17 +1434,23 @@
               .map((c) => `<span class="meta-chip">${escapeHtml(c)}</span>`)
               .join("");
             const tSaveState = savedTrackStates[_trackSaveKey(job.job_id, t.track_index)];
+            const clientFolderName = clientJobSavedFiles.get(job.job_id)?.name || state.localDirHandle?.name;
             const showManualSave =
               state.isCloud &&
-              (t.stage === "completed" || t.stage === "skipped") &&
-              t.rel_path &&
-              (!state.localDirHandle || tSaveState === "failed");
+              (
+                ((t.stage === "completed" || t.stage === "skipped") && (t._blobUrl || (t.rel_path && (!state.localDirHandle || tSaveState === "failed")))) ||
+                (t.stage === "error" && !!t._blobUrl)
+              );
+            const saveHref = t._blobUrl || (t.rel_path ? `/api/library/download?rel_path=${encodeURIComponent(t.rel_path)}` : "");
+            const saveAttr = t.filename ? ` download="${escapeHtml(t.filename)}"` : " download";
             const badgeText =
-              tSaveState === "saved"
-                ? `SAVED TO ${state.localDirHandle ? state.localDirHandle.name.toUpperCase() : "DEVICE"} ✓`
-                : tSaveState === "saving"
-                  ? "SAVING..."
-                  : t.stage || "working";
+              tSaveState === "saved" && t.stage === "skipped"
+                ? `SKIPPED ✓`
+                : tSaveState === "saved"
+                  ? (t._blobUrl ? "READY ✓" : `SAVED TO ${(clientFolderName || "DEVICE").toUpperCase()} ✓`)
+                  : tSaveState === "saving"
+                    ? "SAVING..."
+                    : t.stage || "working";
             return `
               <div class="job-track-item">
                 <div class="job-track-row">
@@ -897,8 +1460,8 @@
                   </div>
                   <div style="display:flex;align-items:center;gap:6px;">
                     ${
-                      showManualSave
-                        ? `<a class="ghost-btn" style="padding:2px 9px;font-size:0.72rem;text-decoration:none;" href="/api/library/download?rel_path=${encodeURIComponent(t.rel_path)}" download>Save ↓</a>`
+                      showManualSave && saveHref
+                        ? `<a class="ghost-btn" style="padding:2px 9px;font-size:0.72rem;text-decoration:none;" href="${escapeHtml(saveHref)}"${saveAttr}>Save ↓</a>`
                         : ""
                     }
                     <span class="status-badge status-${escapeHtml(tSaveState === "saved" ? "completed" : t.stage || "running")}">${escapeHtml(badgeText)}</span>
@@ -911,6 +1474,11 @@
           })
           .join("");
 
+        const clientBlobs = job._clientManaged ? clientJobBlobs.get(job.job_id) : null;
+        const showClientZip = job._clientManaged && clientBlobs && clientBlobs.size > 1;
+        const showServerZip = !job._clientManaged && state.isCloud && (job.completed || 0) + (job.skipped || 0) > 1;
+        const canRetryFailed = job._clientManaged && !canCancel && (job.failed || 0) > 0;
+
         return `
           <div class="job-card ${canCancel ? "is-active" : ""}">
             <div class="job-top">
@@ -920,12 +1488,15 @@
               </div>
               <div class="job-badges">
                 ${
-                  state.isCloud && (job.completed || 0) + (job.skipped || 0) > 1
-                    ? `<a class="secondary-btn" style="padding:4px 11px;font-size:0.74rem;text-decoration:none;" href="/api/jobs/${encodeURIComponent(job.job_id)}/zip" download>Download All (.ZIP)</a>`
-                    : ""
+                  showClientZip
+                    ? `<button class="secondary-btn" style="padding:4px 11px;font-size:0.74rem;" data-client-zip="${escapeHtml(job.job_id)}">Download All (.ZIP)</button>`
+                    : (showServerZip
+                      ? `<a class="secondary-btn" style="padding:4px 11px;font-size:0.74rem;text-decoration:none;" href="/api/jobs/${encodeURIComponent(job.job_id)}/zip" download>Download All (.ZIP)</a>`
+                      : "")
                 }
+                ${canRetryFailed ? `<button class="ghost-btn" style="padding:4px 11px;font-size:0.74rem;" data-retry-job="${escapeHtml(job.job_id)}">Retry Failed (${job.failed})</button>` : ""}
                 <span class="status-badge status-${escapeHtml(job.status)}">${escapeHtml(job.status)}</span>
-                ${canCancel ? `<button class="danger-btn" data-cancel="${job.job_id}">Cancel</button>` : ""}
+                ${canCancel ? `<button class="danger-btn" data-cancel="${escapeHtml(job.job_id)}">Cancel</button>` : ""}
               </div>
             </div>
             ${job.error ? `<div class="job-track-msg" style="color:#fca5a5">${escapeHtml(job.error)}</div>` : ""}
@@ -936,8 +1507,68 @@
 
     $("jobsContainer").querySelectorAll("[data-cancel]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        await fetch(`/api/jobs/${btn.dataset.cancel}/cancel`, { method: "POST" });
+        const jid = btn.dataset.cancel;
+        const job = state.jobs[jid];
+        if (job && job._clientManaged) {
+          job._cancelRequested = true;
+          if (job._controllers) {
+            for (const ctrl of job._controllers) {
+              try { ctrl.abort(); } catch (_) {}
+            }
+          }
+          showToast("Cancelling download...");
+          return;
+        }
+        await fetch(`/api/jobs/${jid}/cancel`, { method: "POST" });
         showToast("Cancelling download...");
+      });
+    });
+
+    $("jobsContainer").querySelectorAll("[data-retry-job]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const jid = btn.dataset.retryJob;
+        const job = state.jobs[jid];
+        if (!job || !job._clientManaged) return;
+        const failedIndices = Object.values(job.tracks || {})
+          .filter((t) => t.stage === "error")
+          .map((t) => Number(t.track_index))
+          .filter((n) => Number.isFinite(n));
+        if (!failedIndices.length) return;
+        showToast(`Retrying ${failedIndices.length} failed track${failedIndices.length === 1 ? "" : "s"}...`);
+        _runClientJobIndices(job, failedIndices).catch(() => {});
+      });
+    });
+
+    $("jobsContainer").querySelectorAll("[data-client-zip]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const jid = btn.dataset.clientZip;
+        const job = state.jobs[jid];
+        const map = clientJobBlobs.get(jid);
+        if (!map || !map.size) return showToast("No downloaded songs available to zip.");
+        btn.disabled = true;
+        const oldText = btn.textContent;
+        btn.textContent = "Zipping...";
+        try {
+          const entries = Array.from(map.entries())
+            .sort((a, b) => a[0] - b[0])
+            .map(([, val]) => val);
+          const zipBlob = await _buildClientZipBlob(entries);
+          const url = URL.createObjectURL(zipBlob);
+          const a = document.createElement("a");
+          const safeTitle = _sanitizeBrowserFilename(job?.title || "SoundVault_Playlist").replace(/\.[^.]+$/, "") || "SoundVault_Playlist";
+          a.href = url;
+          a.download = `${safeTitle}.zip`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
+          showToast(`ZIP ready (${entries.length} songs)!`);
+        } catch (err) {
+          showToast(`Could not build ZIP: ${err?.message || err}`);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = oldText;
+        }
       });
     });
   }
@@ -1343,8 +1974,10 @@
   // Boot
   (async () => {
     await loadConfig();
-    await loadJobs();
-    await loadLibraryCount();
-    connectSSE();
+    if (!state.isCloud) {
+      await loadJobs();
+      await loadLibraryCount();
+      connectSSE();
+    }
   })();
 })();

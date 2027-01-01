@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ import uuid
 import zipfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
@@ -34,9 +36,9 @@ from downloader.config import (
     load_settings,
     save_settings,
 )
-from downloader.engine import download_playlist_or_track
+from downloader.engine import download_playlist_or_track, download_single_track
 from downloader.library import delete_track, get_track_cover, list_library_tracks, resolve_safe_path
-from downloader.models import DownloadOptions, PlaylistInfo
+from downloader.models import DownloadOptions, PlaylistInfo, TrackInfo
 from downloader.resolvers import detect_platform, resolve_link
 from downloader.tagger import read_tags
 
@@ -188,6 +190,17 @@ class DownloadRequest(BaseModel):
     concurrency: int = 2
 
 
+class TrackDownloadRequest(BaseModel):
+    track: dict[str, Any]
+    audio_format: str = "mp3"
+    quality: str = "320"
+    sample_rate: int | None = None
+    enrich_metadata: bool = True
+    embed_cover: bool = True
+    embed_lyrics: bool = True
+    normalize_audio: bool = False
+
+
 # ---------------------------------------------------------------------------
 # API Routes
 # ---------------------------------------------------------------------------
@@ -300,6 +313,73 @@ async def api_resolve(req: ResolveRequest) -> dict[str, Any]:
     data = info.to_dict()
     data["preview_id"] = preview_id
     return data
+
+
+@app.post("/api/track/download")
+async def api_track_download(req: TrackDownloadRequest) -> Response:
+    """Stateless single-track download: encodes in an isolated temp dir, streams bytes back, then cleans up.
+
+    Avoids cross-container HTTP 404s, background thread timeouts (~300s), and /tmp disk exhaustion on cloud deployments.
+    """
+    track = TrackInfo.from_dict(req.track)
+    req_dir = Path(tempfile.mkdtemp(prefix="sv_req_"))
+    options = DownloadOptions(
+        audio_format=req.audio_format,
+        quality=req.quality,
+        sample_rate=req.sample_rate,
+        output_dir=str(req_dir),
+        playlist_subfolder=False,
+        enrich_metadata=req.enrich_metadata,
+        embed_cover=req.embed_cover,
+        embed_lyrics=req.embed_lyrics,
+        normalize_audio=req.normalize_audio,
+        skip_existing=False,
+        save_m3u=False,
+        save_json_sidecar=False,
+        save_cover_file=False,
+        concurrency=1,
+    )
+
+    def _cleanup(dir_path: str = str(req_dir)) -> None:
+        shutil.rmtree(dir_path, ignore_errors=True)
+
+    try:
+        res = await asyncio.to_thread(
+            download_single_track,
+            track=track,
+            options=options,
+            target_dir=req_dir,
+        )
+    except Exception as exc:
+        _cleanup()
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    file_path_str = res.get("path")
+    if res.get("status") != "completed" or not file_path_str or not Path(file_path_str).exists():
+        _cleanup()
+        raise HTTPException(status_code=500, detail=str(res.get("error") or "Track download failed."))
+
+    file_path = Path(file_path_str)
+    filename = str(res.get("filename") or file_path.name)
+    headers = {
+        "Cache-Control": "no-store",
+        "X-SV-Filename": quote(filename, safe=""),
+        "X-SV-Title": quote(str(res.get("title") or track.title), safe=""),
+        "X-SV-Artist": quote(str(res.get("artist") or track.artist_display), safe=""),
+        "X-SV-Genre": quote(str(res.get("genre") or ""), safe=""),
+        "X-SV-Publisher": quote(str(res.get("publisher") or ""), safe=""),
+        "X-SV-Author": quote(str(res.get("author") or ""), safe=""),
+        "X-SV-Cover-Url": quote(str(track.cover_url or ""), safe=""),
+        "X-SV-Size-MB": str(res.get("size_mb") or 0),
+        "Access-Control-Expose-Headers": "X-SV-Filename, X-SV-Title, X-SV-Artist, X-SV-Genre, X-SV-Publisher, X-SV-Author, X-SV-Cover-Url, X-SV-Size-MB",
+    }
+    return FileResponse(
+        file_path,
+        filename=filename,
+        media_type="application/octet-stream",
+        headers=headers,
+        background=BackgroundTask(_cleanup, str(req_dir)),
+    )
 
 
 @app.post("/api/download")

@@ -58,6 +58,22 @@ class TrackInfo:
         d["author_display"] = self.author_display
         return d
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "TrackInfo":
+        valid_fields = cls.__dataclass_fields__.keys()
+        cleaned = {k: v for k, v in (data or {}).items() if k in valid_fields}
+        if not cleaned.get("title"):
+            cleaned["title"] = "Untitled"
+        if not isinstance(cleaned.get("artists"), list):
+            cleaned["artists"] = []
+        if not isinstance(cleaned.get("authors"), list):
+            cleaned["authors"] = []
+        if not isinstance(cleaned.get("lyricists"), list):
+            cleaned["lyricists"] = []
+        if not isinstance(cleaned.get("extra"), dict):
+            cleaned["extra"] = {}
+        return cls(**cleaned)
+
 
 @dataclass
 class PlaylistInfo:
