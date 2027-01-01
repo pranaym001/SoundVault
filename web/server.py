@@ -440,9 +440,11 @@ async def api_events() -> StreamingResponse:
     _SUBSCRIBERS.append(queue)
 
     async def stream():
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + (240.0 if IS_CLOUD else 3600.0)
         try:
             yield f"data: {json.dumps({'type': 'connected'})}\n\n"
-            while True:
+            while loop.time() < deadline:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=20.0)
                     yield f"data: {json.dumps(event)}\n\n"

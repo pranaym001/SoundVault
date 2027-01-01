@@ -12,10 +12,19 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote_plus
 
+import requests
 import yt_dlp
 
-from .config import DEFAULT_DOWNLOAD_DIR, MAX_CONCURRENCY, SUPPORTED_FORMATS, ensure_download_dir
+from .config import (
+    DEFAULT_DOWNLOAD_DIR,
+    HTTP_HEADERS,
+    IS_CLOUD,
+    MAX_CONCURRENCY,
+    SUPPORTED_FORMATS,
+    ensure_download_dir,
+)
 from .enricher import enrich_track
 from .models import DownloadOptions, PlaylistInfo, TrackInfo
 from .resolvers import resolve_link
@@ -53,6 +62,164 @@ def build_output_stem(track: TrackInfo) -> str:
 
 def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def _score_candidate(
+    track: TrackInfo,
+    cand_title: str,
+    cand_artist: str,
+    cand_dur: int | None,
+    min_duration: int = 0,
+) -> float:
+    if min_duration and cand_dur and cand_dur < min_duration:
+        return -999.0
+
+    t_norm = _norm(track.title)
+    a_norm = _norm(track.artists[0] if track.artists else "")
+    t_has_bad_hint = bool(_BAD_TITLE_HINTS.search(track.title))
+    ct_norm = _norm(cand_title)
+    ca_norm = _norm(cand_artist)
+
+    score = 0.0
+    if t_norm and t_norm == ct_norm:
+        score += 55
+    elif t_norm and t_norm in ct_norm:
+        score += 42
+    elif t_norm:
+        tw = set(t_norm.split())
+        cw = set(ct_norm.split())
+        score += (len(tw & cw) / max(len(tw), 1)) * 38
+
+    if a_norm:
+        if a_norm in ct_norm or a_norm in ca_norm:
+            score += 28
+        else:
+            aw = set(a_norm.split())
+            all_w = set((ct_norm + " " + ca_norm).split())
+            score += (len(aw & all_w) / max(len(aw), 1)) * 22
+
+    if not t_has_bad_hint and _BAD_TITLE_HINTS.search(cand_title):
+        score -= 35
+
+    if track.duration and cand_dur:
+        diff = abs(track.duration - cand_dur)
+        if diff <= 3:
+            score += 25
+        elif diff <= 8:
+            score += 16
+        elif diff <= 15:
+            score += 8
+        elif diff <= 30:
+            score -= 5
+        else:
+            score -= 25
+    return score
+
+
+def _find_jiosaavn_matches(track: TrackInfo, max_results: int = 2) -> list[tuple[str, float]]:
+    """Search JioSaavn's public API and return top (perma_url, score) full-length studio matches.
+
+    Also enriches missing publisher/author/lyricist/album/language tags when a strong match is found.
+    """
+    artist_hint = track.artists[0] if track.artists else ""
+    query = f"{track.title} {artist_hint}".strip()
+    try:
+        r = requests.get(
+            "https://www.jiosaavn.com/api.php"
+            f"?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0"
+            f"&q={quote_plus(query)}&n=5",
+            headers=HTTP_HEADERS,
+            timeout=10,
+        )
+        if r.status_code != 200:
+            return []
+        results = r.json().get("results") or []
+    except Exception:
+        return []
+
+    scored: list[tuple[float, str, dict[str, Any]]] = []
+    for item in results:
+        purl = str(item.get("perma_url") or "").strip()
+        if not purl or "/song/" not in purl:
+            continue
+        more = item.get("more_info") or {}
+        cand_title = str(item.get("title") or "").strip()
+        artist_map = more.get("artistMap") or {}
+        artist_names = " ".join(
+            str(a.get("name") or "")
+            for a in (artist_map.get("primary_artists") or artist_map.get("artists") or [])
+        )
+        if not artist_names:
+            artist_names = str(item.get("subtitle") or "")
+        cand_dur = int(more.get("duration") or 0) or None
+
+        sc = _score_candidate(track, cand_title, artist_names, cand_dur, min_duration=45)
+        if sc >= 52:
+            scored.append((sc, purl, item))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    if scored:
+        # Backfill rich metadata from top JioSaavn match without overwriting existing tags
+        best_item = scored[0][2]
+        more = best_item.get("more_info") or {}
+        if not track.publisher and more.get("label"):
+            track.publisher = str(more["label"]).strip()
+        if not track.copyright and more.get("copyright_text"):
+            track.copyright = str(more["copyright_text"]).strip()
+        if not track.album and more.get("album"):
+            track.album = str(more["album"]).strip()
+        if not track.language and best_item.get("language"):
+            track.language = str(best_item["language"]).title()
+        if not track.year and best_item.get("year"):
+            track.year = str(best_item["year"]).strip()
+        if not track.release_date and more.get("release_date"):
+            track.release_date = str(more["release_date"]).strip()
+        if not track.authors and more.get("music"):
+            track.authors = [a.strip() for a in str(more["music"]).split(",") if a.strip()]
+        if not track.lyricists and more.get("lyricist"):
+            track.lyricists = [a.strip() for a in str(more["lyricist"]).split(",") if a.strip()]
+        if not track.genre and best_item.get("language"):
+            track.genre = f"{str(best_item['language']).title()} Music"
+
+    return [(url, sc) for sc, url, _ in scored[:max_results]]
+
+
+def _find_soundcloud_matches(track: TrackInfo, max_results: int = 3) -> list[str]:
+    """Search SoundCloud and skip 30-second Go+ DRM previews."""
+    query = f"{track.title} {track.artists[0] if track.artists else ''}".strip()
+    try:
+        with yt_dlp.YoutubeDL({
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": True,
+            "skip_download": True,
+            "socket_timeout": 15,
+        }) as ydl:
+            info = ydl.extract_info(f"scsearch6:{query}", download=False)
+    except Exception:
+        return []
+
+    scored: list[tuple[float, str]] = []
+    for entry in (info.get("entries") or []):
+        if not entry:
+            continue
+        url = str(entry.get("url") or entry.get("webpage_url") or "").strip()
+        dur = int(entry.get("duration") or 0) or None
+        # Skip 30-second SoundCloud Go+ DRM preview clips
+        if not url or (dur is not None and dur <= 40):
+            continue
+        sc = _score_candidate(
+            track,
+            str(entry.get("title") or ""),
+            str(entry.get("uploader") or ""),
+            dur,
+            min_duration=41,
+        )
+        if sc >= 35:
+            scored.append((sc, url))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [url for _, url in scored[:max_results]]
 
 
 def _find_best_youtube_matches(track: TrackInfo, max_results: int = 4) -> list[str]:
@@ -319,15 +486,43 @@ def download_single_track(
         emit("cancelled", 0, "Cancelled")
         return {"status": "cancelled", "title": track.title, "path": None}
 
-    # Step 2: Gather candidate audio sources (direct URL + ranked YouTube matches + SoundCloud fallback)
-    candidate_urls: list[str] = []
-    if track.direct_audio_url:
-        candidate_urls.append(track.direct_audio_url)
-    else:
-        emit("searching", 16, f"Finding best audio source for '{track.title}'...")
-        candidate_urls = _find_best_youtube_matches(track, max_results=3)
+    # Step 2: Gather candidate audio sources in optimal order
+    # - Direct URL (if user pasted a YouTube/SoundCloud/JioSaavn link)
+    # - JioSaavn native yt-dlp extractor (320 kbps studio M4A, zero DRM, zero bot checks!)
+    # - YouTube/YouTube Music ranked matches (skipped immediately if cloud IP hits bot check)
+    # - Full-length SoundCloud matches (skipping 30s Go+ DRM previews)
+    # - Dailymotion search fallback
+    attempts: list[tuple[str, str, dict[str, Any]]] = []
+    js_opts = {"js_runtimes": {"node": {}}} if _NODE_AVAILABLE else {}
 
-    # Step 3: Download with multi-strategy anti-403 fallback pipeline
+    if track.direct_audio_url:
+        attempts.extend(_build_download_strategies(track.direct_audio_url, track))
+
+    emit("searching", 16, f"Finding best studio audio source for '{track.title}'...")
+
+    # JioSaavn: fastest & cleanest source on BOTH cloud (Vercel) and local PC!
+    jiosaavn_matches = _find_jiosaavn_matches(track, max_results=2)
+    for idx, (js_url, _sc) in enumerate(jiosaavn_matches):
+        attempts.append((
+            "JioSaavn studio audio" if idx == 0 else f"JioSaavn alternate #{idx + 1}",
+            js_url,
+            {"format": "bestaudio/best"},
+        ))
+
+    # YouTube candidates (if not already tried as direct URL)
+    if not track.direct_audio_url:
+        yt_candidates = _find_best_youtube_matches(track, max_results=2 if IS_CLOUD else 3)
+        for idx, cand_url in enumerate(yt_candidates):
+            if idx == 0:
+                attempts.extend(_build_download_strategies(cand_url, track))
+            else:
+                attempts.append((
+                    f"backup YouTube match #{idx + 1}",
+                    cand_url,
+                    {"format": "234/233/bestaudio[protocol^=m3u8]/bestaudio/best", **js_opts},
+                ))
+
+    # Step 3: Download with multi-strategy anti-403 & anti-DRM fallback pipeline
     temp_dir = Path(tempfile.mkdtemp(prefix="umd_"))
     postprocessor_args = _build_ffmpeg_args(options, fmt)
 
@@ -346,37 +541,29 @@ def download_single_track(
         elif status == "finished":
             emit("converting", 82, f"Converting to {fmt.upper()}" + (f" @ {preferred_bitrate} kbps" if preferred_bitrate else " (Best quality)") + "...")
 
-    # Assemble full attempt queue
-    attempts: list[tuple[str, str, dict[str, Any]]] = []
-    for idx, cand_url in enumerate(candidate_urls):
-        if idx == 0:
-            attempts.extend(_build_download_strategies(cand_url, track))
-        else:
-            # For backup candidates, try HLS + node runtime immediately
-            js_opts = {"js_runtimes": {"node": {}}} if _NODE_AVAILABLE else {}
-            attempts.append((
-                f"backup YouTube match #{idx + 1}",
-                cand_url,
-                {"format": "234/233/bestaudio[protocol^=m3u8]/bestaudio/best", **js_opts},
-            ))
-
-    # Final fallback: SoundCloud search (immune to YouTube 403s)
-    sc_query = f"scsearch1:{track.title} {track.artists[0] if track.artists else ''}".strip()
-    attempts.append(("SoundCloud fallback", sc_query, {"format": "bestaudio/best"}))
-
     temp_audio: Path | None = None
     info: dict[str, Any] | None = None
     last_err = ""
+    yt_bot_blocked = False
+    added_late_fallbacks = False
 
     try:
-        for attempt_idx, (label, target_url, extra_opts) in enumerate(attempts):
+        idx = 0
+        while idx < len(attempts):
             if cancel_event and cancel_event.is_set():
                 emit("cancelled", 0, "Cancelled")
                 return {"status": "cancelled", "title": track.title, "path": None}
 
-            if attempt_idx > 0:
-                emit("searching", 20, f"Switching to {label}...")
-                time.sleep(0.35)
+            label, target_url, extra_opts = attempts[idx]
+            idx += 1
+
+            is_yt_attempt = "youtube.com" in target_url or "youtu.be" in target_url
+            if is_yt_attempt and yt_bot_blocked:
+                continue
+
+            if idx > 1:
+                emit("searching", 20, f"Trying {label}...")
+                time.sleep(0.2)
 
             try:
                 temp_audio, info = _attempt_download(
@@ -391,12 +578,28 @@ def download_single_track(
                 break
             except Exception as exc:
                 last_err = str(exc)
-                if "cancelled" in last_err.lower():
+                low = last_err.lower()
+                if "cancelled" in low:
                     raise
-                continue
+                if is_yt_attempt and ("not a bot" in low or "sign in to confirm" in low):
+                    yt_bot_blocked = True
+
+            # Only query extra fallback search engines if primary sources all failed
+            if idx == len(attempts) and not added_late_fallbacks:
+                added_late_fallbacks = True
+                sc_matches = _find_soundcloud_matches(track, max_results=3)
+                for s_i, sc_url in enumerate(sc_matches):
+                    attempts.append((f"SoundCloud non-DRM match #{s_i + 1}", sc_url, {"format": "bestaudio/best"}))
+                dm_query = f"dmsearch2:{track.title} {track.artists[0] if track.artists else ''}".strip()
+                attempts.append(("Dailymotion fallback", dm_query, {"format": "bestaudio/best"}))
 
         if not temp_audio:
-            raise RuntimeError(last_err or "All audio sources failed.")
+            raise RuntimeError(
+                "No playable non-DRM audio source found for this song on the server right now. "
+                "Try downloading it locally via `python app.py` for full YouTube access."
+                if ("drm" in last_err.lower() or "not a bot" in last_err.lower())
+                else (last_err or "All audio sources failed.")
+            )
 
         # Backfill any missing metadata returned by yt-dlp itself
         if info:
