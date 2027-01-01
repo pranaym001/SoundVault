@@ -281,19 +281,69 @@
     }
   }
 
-  async function _fetchWithRetry(url, retries = 3) {
+  function _sanitizeBrowserFilename(name) {
+    const raw = String(name || "song.mp3");
+    const lastDot = raw.lastIndexOf(".");
+    const hasExt = lastDot > 0 && raw.length - lastDot <= 8;
+    let stem = hasExt ? raw.slice(0, lastDot) : raw;
+    const ext = hasExt ? raw.slice(lastDot) : "";
+    stem = stem
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/^[.\s]+|[.\s]+$/g, "");
+    if (!stem || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stem)) {
+      stem = "song";
+    }
+    if (stem.length > 110) stem = stem.slice(0, 110).replace(/[.\s]+$/, "");
+    return `${stem}${ext}`;
+  }
+
+  let localWriteQueue = Promise.resolve();
+
+  async function _fetchWithRetry(url, retries = 5) {
     let lastErr = null;
     for (let i = 0; i < retries; i++) {
       try {
-        const resp = await fetch(url);
+        const resp = await fetch(url, { cache: "no-store" });
         if (resp.ok) return resp;
         lastErr = new Error(`HTTP ${resp.status}`);
+        // Do not wait long on hard client errors other than 404/429 (404 can be transient on cloud routing)
+        if (resp.status >= 400 && resp.status < 500 && resp.status !== 404 && resp.status !== 429) {
+          throw lastErr;
+        }
       } catch (e) {
         lastErr = e;
+        if (e && /^HTTP 4\d\d$/.test(e.message) && e.message !== "HTTP 404" && e.message !== "HTTP 429") {
+          throw e;
+        }
       }
-      await new Promise((r) => setTimeout(r, 600 * (i + 1)));
+      await new Promise((r) => setTimeout(r, 700 * (i + 1)));
     }
     throw lastErr || new Error("Download failed");
+  }
+
+  async function _writeBlobToDirHandle(dirHandle, filename, blob, retries = 3) {
+    let lastErr = null;
+    for (let i = 0; i < retries; i++) {
+      let writable = null;
+      try {
+        const fileHandle = await dirHandle.getFileHandle(filename, { create: true });
+        writable = await fileHandle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (writable) {
+          try { await writable.abort(); } catch (_) {}
+        }
+        // Only retry transient lock/state errors, not user permission denial
+        if (err && err.name === "NotAllowedError") throw err;
+        await new Promise((r) => setTimeout(r, 400 * (i + 1)));
+      }
+    }
+    throw lastErr || new Error("File write failed");
   }
 
   async function saveCompletedTrackToDevice(evt) {
@@ -304,27 +354,30 @@
     savedAutoDownloads.add(dedupKey);
 
     const url = `/api/library/download?rel_path=${encodeURIComponent(evt.rel_path)}`;
-    const filename = evt.filename || evt.rel_path.split("/").pop() || "song.mp3";
+    const filename = _sanitizeBrowserFilename(evt.filename || evt.rel_path.split("/").pop() || "song.mp3");
 
     if (state.localDirHandle) {
       savedTrackStates[tKey] = "saving";
       renderJobs();
-      try {
-        const resp = await _fetchWithRetry(url, 3);
-        const blob = await resp.blob();
-        const fileHandle = await state.localDirHandle.getFileHandle(filename, { create: true });
-        const writable = await fileHandle.createWritable();
-        await writable.write(blob);
-        await writable.close();
-        savedTrackStates[tKey] = "saved";
-        renderJobs();
-        return;
-      } catch (err) {
-        savedTrackStates[tKey] = "failed";
-        showToast(`Could not auto-save "${filename}" — click Save ↓ to retry.`);
-        renderJobs();
-        return;
-      }
+
+      // Serialize fetch + disk writes to avoid NoModificationAllowedError & parallel handle collisions
+      localWriteQueue = localWriteQueue.then(async () => {
+        try {
+          const resp = await _fetchWithRetry(url, 5);
+          const blob = await resp.blob();
+          if (!blob || blob.size === 0) throw new Error("Empty file received");
+          await _writeBlobToDirHandle(state.localDirHandle, filename, blob, 3);
+          savedTrackStates[tKey] = "saved";
+          renderJobs();
+        } catch (err) {
+          console.warn("[SoundVault auto-save failed]", filename, err);
+          savedTrackStates[tKey] = "failed";
+          const reason = err?.message || err?.name || "error";
+          showToast(`Could not auto-save "${filename}" (${reason}) — click Save ↓ to retry.`);
+          renderJobs();
+        }
+      });
+      return;
     }
 
     // Only auto-trigger browser download for a SINGLE song when no folder handle exists.
