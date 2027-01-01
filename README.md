@@ -8,11 +8,15 @@
 
 Download single songs or full playlists (up to **300 tracks**) with **individual high-res cover art**, customizable audio quality, **up to 10 parallel downloads**, and complete embedded metadata — saved directly to any folder you choose on your device.
 
+[![Live Demo](https://img.shields.io/badge/Live_Demo-soundvault--service.vercel.app-FF6A00?style=for-the-badge&logo=vercel&logoColor=white)](https://soundvault-service.vercel.app)
+
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-Web_UI-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![FFmpeg](https://img.shields.io/badge/FFmpeg-Audio_Engine-007808?style=for-the-badge&logo=ffmpeg&logoColor=white)](https://ffmpeg.org/)
 [![yt-dlp](https://img.shields.io/badge/yt--dlp-Multi--Platform-FF6A00?style=for-the-badge)](https://github.com/yt-dlp/yt-dlp)
-[![License: MIT](https://img.shields.io/badge/Theme-Sunset_Ember-FFB703?style=for-the-badge)](#live-sunset-ember-ui)
+[![Theme: Sunset Ember](https://img.shields.io/badge/Theme-Sunset_Ember-FFB703?style=for-the-badge)](#live-sunset-ember-ui)
+
+### [Open Live Web App → soundvault-service.vercel.app](https://soundvault-service.vercel.app)
 
 </div>
 
