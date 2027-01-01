@@ -71,17 +71,26 @@
     state.config = await res.json();
     state.isCloud = !!state.config.is_cloud;
     state.downloadDir = state.config.download_dir;
+    const savedAskPref = localStorage.getItem("sv_ask_location");
     if (state.isCloud) {
-      $("chooseFolderBtn").classList.add("hidden");
+      // Keep Choose Save Folder visible when browser supports saving straight to a local folder
+      if (typeof window.showDirectoryPicker === "function") {
+        $("chooseFolderBtn").classList.remove("hidden");
+        $("folderLabel").textContent = "Choose Save Folder";
+        $("chooseFolderBtn").title = "Pick a folder on your device to save downloaded songs";
+      } else {
+        $("chooseFolderBtn").classList.add("hidden");
+      }
       $("openFolderBtn").classList.add("hidden");
-      $("optAskLocation").checked = false;
-      $("optAskLocation").closest(".toggle-item")?.classList.add("hidden");
-      $("libraryPathText").textContent = "Cloud Session — click Save on any track to download to your device";
+      $("optAskLocation").checked = savedAskPref !== null ? savedAskPref === "1" : true;
+      $("optAskLocation").closest(".toggle-item")?.classList.remove("hidden");
+      $("libraryPathText").textContent = "Cloud Session — completed songs auto-save to your chosen folder or click Save ↓";
     } else {
       $("folderLabel").textContent = state.config.download_folder_name || "Choose Save Folder";
       $("chooseFolderBtn").title = `Current save location: ${state.config.download_dir}`;
       $("libraryPathText").textContent = state.config.download_dir;
-      $("optAskLocation").checked = state.config.ask_save_location !== false;
+      $("optAskLocation").checked =
+        savedAskPref !== null ? savedAskPref === "1" : state.config.ask_save_location !== false;
     }
 
     $("platformStrip").innerHTML = state.config.platforms
@@ -238,16 +247,74 @@
   $("closeFolderModalBtn").addEventListener("click", () => closeFolderModal(null));
   $("folderModal").querySelector(".modal-backdrop").addEventListener("click", () => closeFolderModal(null));
 
-  $("chooseFolderBtn").addEventListener("click", () =>
-    promptChooseFolder("Default Save Folder", "Pick where downloaded songs and playlists are saved")
-  );
+  // Client-side local folder handle (used in cloud/Vercel mode via File System Access API)
+  const savedAutoDownloads = new Set();
+  async function pickBrowserFolderHandle() {
+    if (typeof window.showDirectoryPicker !== "function") return null;
+    try {
+      const handle = await window.showDirectoryPicker({ mode: "readwrite" });
+      state.localDirHandle = handle;
+      $("folderLabel").textContent = handle.name || "Selected Folder";
+      $("chooseFolderBtn").title = `Saving to local folder: ${handle.name}`;
+      showToast(`Selected folder: ${handle.name}`);
+      return handle;
+    } catch (err) {
+      if (err && err.name === "AbortError") return "cancelled";
+      return null;
+    }
+  }
+
+  async function saveCompletedTrackToDevice(evt) {
+    if (!evt || !evt.rel_path || !state.isCloud) return;
+    const key = `${evt.job_id || ""}:${evt.track_index}:${evt.rel_path}`;
+    if (savedAutoDownloads.has(key)) return;
+    savedAutoDownloads.add(key);
+
+    const url = `/api/library/download?rel_path=${encodeURIComponent(evt.rel_path)}`;
+    const filename = evt.filename || evt.rel_path.split("/").pop() || "song.mp3";
+
+    if (state.localDirHandle) {
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error("fetch failed");
+        const blob = await resp.blob();
+        const fileHandle = await state.localDirHandle.getFileHandle(filename, { create: true });
+        const writable = await fileHandle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        showToast(`Saved "${filename}" to ${state.localDirHandle.name}`);
+        return;
+      } catch (_) {
+        // Fallback to normal browser download if folder permission expired
+      }
+    }
+
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  $("chooseFolderBtn").addEventListener("click", () => {
+    if (state.isCloud && typeof window.showDirectoryPicker === "function") {
+      pickBrowserFolderHandle();
+    } else {
+      promptChooseFolder("Default Save Folder", "Pick where downloaded songs and playlists are saved");
+    }
+  });
 
   $("optAskLocation").addEventListener("change", async () => {
-    await fetch("/api/settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ask_save_location: $("optAskLocation").checked }),
-    });
+    const val = $("optAskLocation").checked;
+    localStorage.setItem("sv_ask_location", val ? "1" : "0");
+    if (!state.isCloud) {
+      await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ask_save_location: val }),
+      });
+    }
   });
 
   function renderFormatChips() {
@@ -347,8 +414,8 @@
       skip_existing: $("optSkipExisting").checked,
       playlist_subfolder: $("optSubfolder").checked,
       save_m3u: $("optM3u").checked,
-      save_json_sidecar: $("optJsonSidecar").checked,
-      save_cover_file: $("optSaveCoverFile").checked,
+      save_json_sidecar: false,
+      save_cover_file: false,
     };
   }
 
@@ -430,17 +497,27 @@
 
     try {
       let selectedDir = state.downloadDir || null;
-      if (!state.isCloud && $("optAskLocation").checked) {
-        const label = usePreviewSelection && state.preview?.title ? `"${state.preview.title}"` : "this download";
-        const picked = await promptChooseFolder(
-          "Choose Where to Save",
-          `Select a local folder to save ${label}`
-        );
-        if (!picked) {
-          showToast("Download cancelled — no save folder chosen.");
-          return;
+      if ($("optAskLocation").checked) {
+        if (state.isCloud) {
+          if (typeof window.showDirectoryPicker === "function") {
+            const handle = await pickBrowserFolderHandle();
+            if (handle === "cancelled") {
+              showToast("Download cancelled — no save folder chosen.");
+              return;
+            }
+          }
+        } else {
+          const label = usePreviewSelection && state.preview?.title ? `"${state.preview.title}"` : "this download";
+          const picked = await promptChooseFolder(
+            "Choose Where to Save",
+            `Select a local folder to save ${label}`
+          );
+          if (!picked) {
+            showToast("Download cancelled — no save folder chosen.");
+            return;
+          }
+          selectedDir = picked;
         }
-        selectedDir = picked;
       }
 
       const body = { url, output_dir: selectedDir, ...collectOptions() };
@@ -592,6 +669,9 @@
               job.completed = Object.values(job.tracks).filter((t) => t.stage === "completed").length;
               job.skipped = Object.values(job.tracks).filter((t) => t.stage === "skipped").length;
               job.failed = Object.values(job.tracks).filter((t) => t.stage === "error").length;
+              if (state.isCloud && evt.stage === "completed" && evt.rel_path) {
+                saveCompletedTrackToDevice(evt);
+              }
             }
             renderJobs();
           }
