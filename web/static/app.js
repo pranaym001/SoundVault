@@ -327,15 +327,19 @@
       }
     }
 
-    // Fallback when browser doesn't support showDirectoryPicker() (e.g. Firefox / iOS Safari)
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    savedTrackStates[tKey] = "saved";
-    renderJobs();
+    // Only auto-trigger browser download for a SINGLE song when no folder handle exists.
+    // For playlists (total > 1), do NOT spam one Save dialog per song — use the single "Download All (.ZIP)" button!
+    const totalTracks = Number(evt.track_total || 1);
+    if (totalTracks <= 1) {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      savedTrackStates[tKey] = "saved";
+      renderJobs();
+    }
   }
 
   $("chooseFolderBtn").addEventListener("click", () => {
@@ -581,9 +585,9 @@
       if (data.status === "already_running") {
         showToast("Already downloading in your queue!");
       } else if (state.isCloud && state.localDirHandle) {
-        showToast(`Download started! Saving every song automatically to "${state.localDirHandle.name}"`);
+        showToast(`Saving every song directly into "${state.localDirHandle.name}" — no per-song popups!`);
       } else if (state.isCloud) {
-        showToast("Download started! Songs will download automatically when ready.");
+        showToast("Browser blocked direct folder access — use 'Download All (.ZIP)' to save the whole playlist in 1 click!");
       } else {
         showToast(`Download started! Saving to ${selectedDir || "selected folder"}`);
       }
@@ -684,6 +688,11 @@
                 <div class="muted">${escapeHtml(platformLabel(job.platform))} • ${escapeHtml(job.format)} ${escapeHtml(job.quality === "best" ? "Best" : job.quality + " kbps")} • ${job.completed || 0}/${job.total || 1} saved${job.skipped ? ` • ${job.skipped} skipped` : ""}${job.failed ? ` • ${job.failed} failed` : ""}</div>
               </div>
               <div class="job-badges">
+                ${
+                  state.isCloud && (job.completed || 0) + (job.skipped || 0) > 1
+                    ? `<a class="secondary-btn" style="padding:4px 11px;font-size:0.74rem;text-decoration:none;" href="/api/jobs/${encodeURIComponent(job.job_id)}/zip" download>Download All (.ZIP)</a>`
+                    : ""
+                }
                 <span class="status-badge status-${escapeHtml(job.status)}">${escapeHtml(job.status)}</span>
                 ${canCancel ? `<button class="danger-btn" data-cancel="${job.job_id}">Cancel</button>` : ""}
               </div>

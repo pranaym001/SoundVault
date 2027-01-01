@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +19,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from downloader.config import (
     DEFAULT_DOWNLOAD_DIR,
@@ -523,6 +527,52 @@ async def api_library_download(rel_path: str = Query(...)) -> FileResponse:
     if not path:
         raise HTTPException(status_code=404, detail="Audio file not found.")
     return FileResponse(path, filename=path.name, media_type="application/octet-stream")
+
+
+@app.get("/api/jobs/{job_id}/zip")
+async def api_job_zip(job_id: str) -> Response:
+    """Bundle all completed/skipped tracks of a job into a single downloadable ZIP archive."""
+    with _LOCK:
+        job = _JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Download job not found.")
+        job_title = str(job.get("title") or "playlist")
+        tracks_copy = list((job.get("tracks") or {}).values())
+
+    active_dir = _active_download_dir()
+    files: list[Path] = []
+    seen: set[Path] = set()
+    for t in tracks_copy:
+        rel = t.get("rel_path")
+        if not rel or t.get("stage") not in ("completed", "skipped"):
+            continue
+        p = resolve_safe_path(rel, active_dir)
+        if p and p not in seen:
+            seen.add(p)
+            files.append(p)
+
+    if not files:
+        raise HTTPException(status_code=404, detail="No completed songs available to zip yet.")
+
+    def _build_zip_file() -> str:
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".zip", prefix="sv_zip_")
+        tmp_path = tmp.name
+        tmp.close()
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            for fp in files:
+                zf.write(fp, arcname=fp.name)
+        return tmp_path
+
+    zip_path = await asyncio.to_thread(_build_zip_file)
+    safe_name = "".join(c for c in job_title if c not in '<>:"/\\|?*').strip(" .")[:80] or "SoundVault_Playlist"
+    if safe_name.startswith("http"):
+        safe_name = "SoundVault_Playlist"
+    return FileResponse(
+        zip_path,
+        filename=f"{safe_name}.zip",
+        media_type="application/zip",
+        background=BackgroundTask(lambda p=zip_path: os.path.exists(p) and os.unlink(p)),
+    )
 
 
 @app.delete("/api/library")
