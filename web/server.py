@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from downloader.config import (
     DEFAULT_DOWNLOAD_DIR,
+    IS_CLOUD,
     MAX_CONCURRENCY,
     MAX_PLAYLIST_TRACKS,
     QUALITY_PRESETS,
@@ -197,9 +198,10 @@ async def api_config() -> dict[str, Any]:
     active_dir = _active_download_dir()
     settings = load_settings()
     return {
+        "is_cloud": IS_CLOUD,
         "download_dir": str(active_dir),
         "download_folder_name": active_dir.name or str(active_dir),
-        "ask_save_location": bool(settings.get("ask_save_location", True)),
+        "ask_save_location": bool(settings.get("ask_save_location", not IS_CLOUD)),
         "max_playlist_tracks": MAX_PLAYLIST_TRACKS,
         "max_concurrency": MAX_CONCURRENCY,
         "formats": SUPPORTED_FORMATS,
@@ -296,8 +298,9 @@ async def api_download(req: DownloadRequest) -> dict[str, Any]:
     job_id = uuid.uuid4().hex[:10]
     cancel_event = threading.Event()
 
-    target_dir = ensure_download_dir(req.output_dir) if req.output_dir else _active_download_dir()
-    save_settings({"download_dir": str(target_dir)})
+    target_dir = _active_download_dir() if IS_CLOUD else (ensure_download_dir(req.output_dir) if req.output_dir else _active_download_dir())
+    if not IS_CLOUD:
+        save_settings({"download_dir": str(target_dir)})
 
     options = DownloadOptions(
         audio_format=req.audio_format,
@@ -353,6 +356,11 @@ async def api_download(req: DownloadRequest) -> dict[str, Any]:
             if evt.get("stage") == "resolving":
                 job["message"] = evt.get("message", "")
             else:
+                if evt.get("path") and not evt.get("rel_path"):
+                    try:
+                        evt["rel_path"] = Path(evt["path"]).resolve().relative_to(target_dir.resolve()).as_posix()
+                    except Exception:
+                        evt["rel_path"] = evt.get("filename") or ""
                 idx = str(evt.get("track_index", 0))
                 job["tracks"][idx] = evt
                 job["total"] = max(job["total"], int(evt.get("track_total", 1)))
@@ -487,6 +495,14 @@ async def api_library_audio(rel_path: str = Query(...)) -> FileResponse:
     return FileResponse(path)
 
 
+@app.get("/api/library/download")
+async def api_library_download(rel_path: str = Query(...)) -> FileResponse:
+    path = resolve_safe_path(rel_path, _active_download_dir())
+    if not path:
+        raise HTTPException(status_code=404, detail="Audio file not found.")
+    return FileResponse(path, filename=path.name, media_type="application/octet-stream")
+
+
 @app.delete("/api/library")
 async def api_library_delete(rel_path: str = Query(...)) -> dict[str, Any]:
     ok = await asyncio.to_thread(delete_track, rel_path, _active_download_dir())
@@ -498,6 +514,8 @@ async def api_library_delete(rel_path: str = Query(...)) -> dict[str, Any]:
 @app.post("/api/open-folder")
 async def api_open_folder() -> dict[str, Any]:
     folder = _active_download_dir()
+    if IS_CLOUD:
+        return {"opened": False, "path": "Browser Downloads", "error": "Cloud mode saves files directly to your browser Downloads."}
     try:
         if sys.platform == "win32":
             os.startfile(str(folder))  # type: ignore[attr-defined]

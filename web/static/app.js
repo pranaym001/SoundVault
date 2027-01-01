@@ -69,11 +69,20 @@
   async function loadConfig() {
     const res = await fetch("/api/config");
     state.config = await res.json();
+    state.isCloud = !!state.config.is_cloud;
     state.downloadDir = state.config.download_dir;
-    $("folderLabel").textContent = state.config.download_folder_name || "Choose Save Folder";
-    $("chooseFolderBtn").title = `Current save location: ${state.config.download_dir}`;
-    $("libraryPathText").textContent = state.config.download_dir;
-    $("optAskLocation").checked = state.config.ask_save_location !== false;
+    if (state.isCloud) {
+      $("chooseFolderBtn").classList.add("hidden");
+      $("openFolderBtn").classList.add("hidden");
+      $("optAskLocation").checked = false;
+      $("optAskLocation").closest(".toggle-item")?.classList.add("hidden");
+      $("libraryPathText").textContent = "Cloud Session — click Save on any track to download to your device";
+    } else {
+      $("folderLabel").textContent = state.config.download_folder_name || "Choose Save Folder";
+      $("chooseFolderBtn").title = `Current save location: ${state.config.download_dir}`;
+      $("libraryPathText").textContent = state.config.download_dir;
+      $("optAskLocation").checked = state.config.ask_save_location !== false;
+    }
 
     $("platformStrip").innerHTML = state.config.platforms
       .map(
@@ -412,7 +421,7 @@
     if (!url) return showToast("Please paste a song or playlist link first.");
 
     let selectedDir = state.downloadDir || null;
-    if ($("optAskLocation").checked) {
+    if (!state.isCloud && $("optAskLocation").checked) {
       const label = usePreviewSelection && state.preview?.title ? `"${state.preview.title}"` : "this download";
       const picked = await promptChooseFolder(
         "Choose Where to Save",
@@ -442,7 +451,7 @@
     });
     const data = await res.json();
     if (!res.ok) return showToast(data.detail || "Could not start download.");
-    showToast(`Download started! Saving to ${selectedDir || "selected folder"}`);
+    showToast(state.isCloud ? "Processing on server — click 'Save ↓' when each song finishes!" : `Download started! Saving to ${selectedDir || "selected folder"}`);
   }
 
   $("downloadBtn").addEventListener("click", () => startDownload(false));
@@ -497,7 +506,14 @@
                     <strong>${escapeHtml(t.title || "Track")}</strong>
                     <span class="muted">${t.artist ? " — " + escapeHtml(t.artist) : ""}</span>
                   </div>
-                  <span class="status-badge status-${escapeHtml(t.stage || "running")}">${escapeHtml(t.stage || "working")}</span>
+                  <div style="display:flex;align-items:center;gap:6px;">
+                    ${
+                      (t.stage === "completed" || t.stage === "skipped") && t.rel_path
+                        ? `<a class="ghost-btn" style="padding:2px 9px;font-size:0.72rem;text-decoration:none;" href="/api/library/download?rel_path=${encodeURIComponent(t.rel_path)}" download>Save ↓</a>`
+                        : ""
+                    }
+                    <span class="status-badge status-${escapeHtml(t.stage || "running")}">${escapeHtml(t.stage || "working")}</span>
+                  </div>
                 </div>
                 <div class="progress-bar"><div class="progress-fill" style="width:${Math.min(100, t.percent || 0)}%"></div></div>
                 <div class="job-track-msg">${escapeHtml(t.message || "")}</div>
@@ -613,6 +629,7 @@
               </div>
               <div class="lib-actions">
                 <button class="ghost-btn" data-play="${escapeHtml(t.rel_path)}" data-title="${escapeHtml(t.title)}" data-artist="${escapeHtml(t.artist)}" data-cover="${t.has_cover ? `/api/library/cover?rel_path=${enc}` : ""}">Play</button>
+                <a class="ghost-btn" style="text-decoration:none;justify-content:center;padding:6px 8px;font-size:0.76rem;flex:1;" href="/api/library/download?rel_path=${enc}" download>Save</a>
                 <button class="secondary-btn" data-tags="${escapeHtml(t.rel_path)}">Tags</button>
                 <button class="danger-btn" data-del="${escapeHtml(t.rel_path)}">Del</button>
               </div>

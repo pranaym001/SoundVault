@@ -4,11 +4,22 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_DOWNLOAD_DIR = BASE_DIR / "downloaded music"
-SETTINGS_FILE = BASE_DIR / ".settings.json"
+IS_CLOUD = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV") or os.getenv("CLOUD_MODE") == "1")
+
+
+def _default_writable_base() -> Path:
+    if IS_CLOUD:
+        return Path(tempfile.gettempdir())
+    return BASE_DIR
+
+
+_WRITABLE_BASE = _default_writable_base()
+DEFAULT_DOWNLOAD_DIR = _WRITABLE_BASE / "downloaded music"
+SETTINGS_FILE = _WRITABLE_BASE / ".settings.json"
 ENV_FILE = BASE_DIR / ".env"
 MAX_PLAYLIST_TRACKS = 300
 MAX_CONCURRENCY = 10
@@ -112,7 +123,7 @@ def ensure_download_dir(path: Path | str | None = None) -> Path:
 def load_settings() -> dict:
     defaults = {
         "download_dir": str(DEFAULT_DOWNLOAD_DIR),
-        "ask_save_location": True,
+        "ask_save_location": not IS_CLOUD,
     }
     if SETTINGS_FILE.exists():
         try:
@@ -121,6 +132,9 @@ def load_settings() -> dict:
                 defaults.update(data)
         except Exception:
             pass
+    if IS_CLOUD:
+        defaults["download_dir"] = str(DEFAULT_DOWNLOAD_DIR)
+        defaults["ask_save_location"] = False
     return defaults
 
 
