@@ -1,0 +1,43 @@
+# Environment & local secrets
+.env
+.env.local
+*.env
+
+# Local user preferences (last chosen download folder, etc.)
+.settings.json
+
+# Downloaded audio & user media folders
+downloaded music/
+downloaded songs/
+*.mp3
+*.m4a
+*.flac
+*.opus
+*.ogg
+*.wav
+*.m3u
+*.part
+*.ytdl
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+.Python
+pip-log.txt
+
+# Temp & logs
+*.log
+tmp/
+temp/
+
+# IDEs & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

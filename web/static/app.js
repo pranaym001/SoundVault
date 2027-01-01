@@ -1,0 +1,897 @@
+(() => {
+  const state = {
+    config: null,
+    audioFormat: "mp3",
+    quality: "320",
+    preview: null,
+    jobs: {},
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function formatDuration(sec) {
+    if (!sec || sec <= 0) return "--:--";
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  function platformLabel(id) {
+    const map = {
+      youtube_music: "YouTube Music",
+      youtube: "YouTube",
+      spotify: "Spotify",
+      jiosaavn: "JioSaavn",
+      gaana: "Gaana",
+      apple_music: "Apple Music",
+      deezer: "Deezer",
+      soundcloud: "SoundCloud",
+      bandcamp: "Bandcamp",
+      mixcloud: "Mixcloud",
+      audiomack: "Audiomack",
+      tidal: "Tidal",
+      wynk: "Wynk",
+      search: "Smart Search",
+      generic: "Universal Link",
+    };
+    return map[id] || id || "Universal";
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2800);
+  }
+
+  // Tabs
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      $(`tab-${btn.dataset.tab}`).classList.add("active");
+      if (btn.dataset.tab === "library") loadLibrary();
+    });
+  });
+
+  // Load config & render chips
+  async function loadConfig() {
+    const res = await fetch("/api/config");
+    state.config = await res.json();
+    state.downloadDir = state.config.download_dir;
+    $("folderLabel").textContent = state.config.download_folder_name || "Choose Save Folder";
+    $("chooseFolderBtn").title = `Current save location: ${state.config.download_dir}`;
+    $("libraryPathText").textContent = state.config.download_dir;
+    $("optAskLocation").checked = state.config.ask_save_location !== false;
+
+    $("platformStrip").innerHTML = state.config.platforms
+      .map(
+        (p) =>
+          `<span class="platform-pill"><span class="platform-dot" style="background:${p.color}"></span>${escapeHtml(p.name)}</span>`
+      )
+      .join("");
+
+    renderFormatChips();
+    renderQualityChips();
+  }
+
+  // In-app Folder Browser Modal (reliable across every browser & OS)
+  let folderModalResolve = null;
+  let browsingPath = "";
+  let browsingParent = null;
+
+  async function refreshFolderList(path) {
+    const r = await fetch(`/api/fs/list?path=${encodeURIComponent(path || "")}`);
+    const d = await r.json();
+    browsingPath = d.path;
+    browsingParent = d.parent;
+    $("folderPathInput").value = d.path;
+    $("folderUpBtn").disabled = !d.parent;
+
+    if (!d.dirs.length) {
+      $("folderList").innerHTML = `<div class="empty-state" style="padding:24px">No subfolders here. Click <strong>Save Here</strong> to save directly in this folder, or create a new folder below.</div>`;
+      return;
+    }
+
+    $("folderList").innerHTML = d.dirs
+      .map(
+        (dir) =>
+          `<button type="button" class="folder-item" data-path="${escapeHtml(dir.path)}">
+            <span>📁</span>
+            <span>${escapeHtml(dir.name)}</span>
+          </button>`
+      )
+      .join("");
+
+    $("folderList").querySelectorAll(".folder-item").forEach((el) => {
+      el.addEventListener("click", () => refreshFolderList(el.dataset.path));
+    });
+  }
+
+  async function applySaveFolder(path) {
+    const r = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ download_dir: path }),
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      showToast(d.detail || "Invalid folder path.");
+      return null;
+    }
+    state.downloadDir = d.download_dir;
+    $("folderLabel").textContent = d.download_folder_name || d.download_dir;
+    $("chooseFolderBtn").title = `Current save location: ${d.download_dir}`;
+    $("libraryPathText").textContent = d.download_dir;
+    loadLibraryCount();
+    showToast(`Save folder: ${d.download_dir}`);
+    return d.download_dir;
+  }
+
+  function closeFolderModal(resultPath = null) {
+    $("folderModal").classList.add("hidden");
+    const resolver = folderModalResolve;
+    folderModalResolve = null;
+    if (resolver) resolver(resultPath);
+  }
+
+  async function promptChooseFolder(title = "Choose Where to Save", subtitle = "Select a folder on your device for this download") {
+    $("folderModalTitle").textContent = title;
+    $("folderModalSub").textContent = subtitle;
+    $("newFolderNameInput").value = "";
+
+    const rootsRes = await fetch("/api/fs/roots");
+    const rootsData = await rootsRes.json();
+    $("folderRoots").innerHTML = rootsData.roots
+      .map((rt) => `<button type="button" class="root-chip" data-root="${escapeHtml(rt.path)}">${escapeHtml(rt.label)}</button>`)
+      .join("");
+    $("folderRoots").querySelectorAll(".root-chip").forEach((btn) => {
+      btn.addEventListener("click", () => refreshFolderList(btn.dataset.root));
+    });
+
+    await refreshFolderList(state.downloadDir || rootsData.current);
+    $("folderModal").classList.remove("hidden");
+
+    return new Promise((resolve) => {
+      folderModalResolve = resolve;
+    });
+  }
+
+  $("folderUpBtn").addEventListener("click", () => {
+    if (browsingParent) refreshFolderList(browsingParent);
+  });
+  $("folderGoBtn").addEventListener("click", () => {
+    const val = $("folderPathInput").value.trim();
+    if (val) refreshFolderList(val);
+  });
+  $("folderPathInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      const val = $("folderPathInput").value.trim();
+      if (val) refreshFolderList(val);
+    }
+  });
+  $("createFolderBtn").addEventListener("click", async () => {
+    const name = $("newFolderNameInput").value.trim();
+    if (!name) return showToast("Enter a folder name first.");
+    const r = await fetch("/api/fs/mkdir", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ parent: browsingPath, name }),
+    });
+    const d = await r.json();
+    if (!r.ok) return showToast(d.detail || "Could not create folder.");
+    $("newFolderNameInput").value = "";
+    await refreshFolderList(d.path);
+    showToast(`Created folder: ${d.name}`);
+  });
+  $("confirmFolderBtn").addEventListener("click", async () => {
+    const typed = $("folderPathInput").value.trim() || browsingPath;
+    if (!typed) return showToast("Please select a valid folder.");
+    const saved = await applySaveFolder(typed);
+    if (saved) closeFolderModal(saved);
+  });
+  $("nativePickerBtn").addEventListener("click", async () => {
+    const btn = $("nativePickerBtn");
+    btn.disabled = true;
+    btn.textContent = "Opening...";
+    try {
+      const r = await fetch("/api/choose-folder", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: browsingPath || state.downloadDir || null }),
+      });
+      const d = await r.json();
+      if (d.selected && d.path) {
+        const saved = await applySaveFolder(d.path);
+        if (saved) closeFolderModal(saved);
+      } else {
+        showToast("Windows dialog cancelled or unavailable — use the browser above.");
+      }
+    } catch (_) {
+      showToast("Use the folder browser above.");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Windows Dialog";
+    }
+  });
+  $("cancelFolderBtn").addEventListener("click", () => closeFolderModal(null));
+  $("closeFolderModalBtn").addEventListener("click", () => closeFolderModal(null));
+  $("folderModal").querySelector(".modal-backdrop").addEventListener("click", () => closeFolderModal(null));
+
+  $("chooseFolderBtn").addEventListener("click", () =>
+    promptChooseFolder("Default Save Folder", "Pick where downloaded songs and playlists are saved")
+  );
+
+  $("optAskLocation").addEventListener("change", async () => {
+    await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ask_save_location: $("optAskLocation").checked }),
+    });
+  });
+
+  function renderFormatChips() {
+    const formats = state.config.formats;
+    $("formatChips").innerHTML = Object.entries(formats)
+      .map(
+        ([key, info]) =>
+          `<button type="button" class="chip ${state.audioFormat === key ? "active" : ""}" data-fmt="${key}" title="${escapeHtml(info.description)}">${escapeHtml(info.label)}</button>`
+      )
+      .join("");
+
+    $("formatChips").querySelectorAll(".chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.audioFormat = btn.dataset.fmt;
+        const info = formats[state.audioFormat];
+        if (info.lossless) {
+          state.quality = "best";
+        } else if (state.quality === "best") {
+          state.quality = info.default_bitrate || "320";
+        }
+        renderFormatChips();
+        renderQualityChips();
+      });
+    });
+  }
+
+  function renderQualityChips() {
+    const isLossless = state.config.formats[state.audioFormat]?.lossless;
+    $("qualityChips").innerHTML = state.config.qualities
+      .map((q) => {
+        const disabled = isLossless && q.id !== "best";
+        const active = isLossless ? q.id === "best" : state.quality === q.id;
+        return `<button type="button" class="chip ${active ? "active" : ""}" data-q="${q.id}" ${disabled ? "disabled" : ""} title="${escapeHtml(q.description)}">${escapeHtml(q.label)}</button>`;
+      })
+      .join("");
+
+    $("qualityChips").querySelectorAll(".chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        state.quality = btn.dataset.q;
+        renderQualityChips();
+      });
+    });
+  }
+
+  // Platform auto-detection as user types/pastes
+  let detectTimer = null;
+  $("urlInput").addEventListener("input", () => {
+    clearTimeout(detectTimer);
+    const val = $("urlInput").value.trim();
+    if (!val) {
+      $("detectedBadge").classList.add("hidden");
+      return;
+    }
+    detectTimer = setTimeout(async () => {
+      try {
+        const r = await fetch("/api/detect", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: val }),
+        });
+        const data = await r.json();
+        const badge = $("detectedBadge");
+        badge.textContent = `Detected: ${platformLabel(data.platform)}`;
+        badge.classList.remove("hidden");
+      } catch (_) {}
+    }, 180);
+  });
+
+  $("pasteBtn").addEventListener("click", async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      $("urlInput").value = text.trim();
+      $("urlInput").dispatchEvent(new Event("input"));
+    } catch (_) {
+      showToast("Clipboard access blocked — press Ctrl+V instead");
+    }
+  });
+
+  $("openFolderBtn").addEventListener("click", async () => {
+    const r = await fetch("/api/open-folder", { method: "POST" });
+    const d = await r.json();
+    showToast(d.opened ? `Opened ${d.path}` : `Folder: ${d.path}`);
+  });
+
+  function collectOptions() {
+    const sr = $("sampleRateSelect").value;
+    return {
+      audio_format: state.audioFormat,
+      quality: state.quality,
+      sample_rate: sr ? parseInt(sr, 10) : null,
+      concurrency: parseInt($("concurrencySelect").value, 10) || 2,
+      enrich_metadata: $("optEnrich").checked,
+      embed_cover: $("optCover").checked,
+      embed_lyrics: $("optLyrics").checked,
+      normalize_audio: $("optNormalize").checked,
+      skip_existing: $("optSkipExisting").checked,
+      playlist_subfolder: $("optSubfolder").checked,
+      save_m3u: $("optM3u").checked,
+      save_json_sidecar: $("optJsonSidecar").checked,
+      save_cover_file: $("optSaveCoverFile").checked,
+    };
+  }
+
+  // Preview tracks
+  $("previewBtn").addEventListener("click", async () => {
+    const url = $("urlInput").value.trim();
+    if (!url) return showToast("Please paste a song or playlist link first.");
+    const btn = $("previewBtn");
+    btn.disabled = true;
+    btn.textContent = "Loading...";
+    try {
+      const res = await fetch("/api/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Failed to analyze link.");
+      state.preview = data;
+      renderPreview(data);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Preview";
+    }
+  });
+
+  function renderPreview(data) {
+    $("previewSection").classList.remove("hidden");
+    $("previewPlatform").textContent = `${platformLabel(data.platform)} • ${data.kind}`;
+    $("previewTitle").textContent = data.title;
+    $("previewSub").textContent = `${data.track_count} track${data.track_count === 1 ? "" : "s"}${data.author ? " • " + data.author : ""}`;
+    if (data.cover_url) {
+      $("previewCover").src = data.cover_url;
+      $("previewCover").classList.remove("hidden");
+    } else {
+      $("previewCover").classList.add("hidden");
+    }
+
+    $("previewTracks").innerHTML = data.tracks
+      .map(
+        (t, i) => `
+        <label class="track-row">
+          <input type="checkbox" class="track-check" data-idx="${i}" checked />
+          ${
+            t.cover_url
+              ? `<img class="track-row-cover" src="${escapeHtml(t.cover_url)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'" />`
+              : `<div class="track-row-cover" style="display:grid;place-items:center;color:rgba(255,255,255,0.35);font-size:16px">♪</div>`
+          }
+          <div class="track-row-info">
+            <div class="track-row-title">${escapeHtml(t.title)}</div>
+            <div class="track-row-sub">${escapeHtml(t.artist_display)}${t.album ? " • " + escapeHtml(t.album) : ""}${t.genre ? " • " + escapeHtml(t.genre) : ""}</div>
+          </div>
+          <span class="track-row-dur">${formatDuration(t.duration)}</span>
+        </label>`
+      )
+      .join("");
+  }
+
+  $("selectAllBtn").addEventListener("click", () => {
+    document.querySelectorAll(".track-check").forEach((c) => (c.checked = true));
+  });
+  $("deselectAllBtn").addEventListener("click", () => {
+    document.querySelectorAll(".track-check").forEach((c) => (c.checked = false));
+  });
+
+  async function startDownload(usePreviewSelection = false) {
+    const url = $("urlInput").value.trim();
+    if (!url) return showToast("Please paste a song or playlist link first.");
+
+    let selectedDir = state.downloadDir || null;
+    if ($("optAskLocation").checked) {
+      const label = usePreviewSelection && state.preview?.title ? `"${state.preview.title}"` : "this download";
+      const picked = await promptChooseFolder(
+        "Choose Where to Save",
+        `Select a local folder to save ${label}`
+      );
+      if (!picked) {
+        showToast("Download cancelled — no save folder chosen.");
+        return;
+      }
+      selectedDir = picked;
+    }
+
+    const body = { url, output_dir: selectedDir, ...collectOptions() };
+    if (usePreviewSelection && state.preview) {
+      const selected = Array.from(document.querySelectorAll(".track-check:checked")).map((c) =>
+        parseInt(c.dataset.idx, 10)
+      );
+      if (!selected.length) return showToast("Select at least one track to download.");
+      body.preview_id = state.preview.preview_id;
+      body.selected_indices = selected;
+    }
+
+    const res = await fetch("/api/download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) return showToast(data.detail || "Could not start download.");
+    showToast(`Download started! Saving to ${selectedDir || "selected folder"}`);
+  }
+
+  $("downloadBtn").addEventListener("click", () => startDownload(false));
+  $("downloadSelectedBtn").addEventListener("click", () => startDownload(true));
+  $("urlInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") startDownload(false);
+  });
+
+  $("clearJobsBtn").addEventListener("click", async () => {
+    await fetch("/api/jobs/completed", { method: "DELETE" });
+    await loadJobs();
+  });
+
+  // Live jobs via SSE
+  async function loadJobs() {
+    const r = await fetch("/api/jobs");
+    const d = await r.json();
+    state.jobs = {};
+    for (const j of d.jobs) state.jobs[j.job_id] = j;
+    renderJobs();
+  }
+
+  function renderJobs() {
+    const list = Object.values(state.jobs);
+    if (!list.length) {
+      $("jobsContainer").innerHTML =
+        `<div class="empty-state">No downloads yet. Paste any Spotify, YouTube Music, JioSaavn, Gaana, Apple Music, Deezer, or SoundCloud link above to begin.</div>`;
+      return;
+    }
+
+    $("jobsContainer").innerHTML = list
+      .sort((a, b) => (b._seq || 0) - (a._seq || 0))
+      .map((job) => {
+        const tracks = Object.values(job.tracks || {});
+        const canCancel = job.status === "running" || job.status === "queued";
+        const trackRows = tracks
+          .sort((a, b) => (a.track_index || 0) - (b.track_index || 0))
+          .map((t) => {
+            const chips = [
+              t.genre ? `Genre: ${t.genre}` : "",
+              t.author ? `Author: ${t.author}` : "",
+              t.publisher ? `Publisher: ${t.publisher}` : "",
+              t.size_mb ? `${t.size_mb} MB` : "",
+            ]
+              .filter(Boolean)
+              .map((c) => `<span class="meta-chip">${escapeHtml(c)}</span>`)
+              .join("");
+            return `
+              <div class="job-track-item">
+                <div class="job-track-row">
+                  <div>
+                    <strong>${escapeHtml(t.title || "Track")}</strong>
+                    <span class="muted">${t.artist ? " — " + escapeHtml(t.artist) : ""}</span>
+                  </div>
+                  <span class="status-badge status-${escapeHtml(t.stage || "running")}">${escapeHtml(t.stage || "working")}</span>
+                </div>
+                <div class="progress-bar"><div class="progress-fill" style="width:${Math.min(100, t.percent || 0)}%"></div></div>
+                <div class="job-track-msg">${escapeHtml(t.message || "")}</div>
+                ${chips ? `<div class="meta-chips">${chips}</div>` : ""}
+              </div>`;
+          })
+          .join("");
+
+        return `
+          <div class="job-card ${canCancel ? "is-active" : ""}">
+            <div class="job-top">
+              <div>
+                <div class="job-title">${escapeHtml(job.title || job.url)}</div>
+                <div class="muted">${escapeHtml(platformLabel(job.platform))} • ${escapeHtml(job.format)} ${escapeHtml(job.quality === "best" ? "Best" : job.quality + " kbps")} • ${job.completed || 0}/${job.total || 1} saved${job.skipped ? ` • ${job.skipped} skipped` : ""}${job.failed ? ` • ${job.failed} failed` : ""}</div>
+              </div>
+              <div class="job-badges">
+                <span class="status-badge status-${escapeHtml(job.status)}">${escapeHtml(job.status)}</span>
+                ${canCancel ? `<button class="danger-btn" data-cancel="${job.job_id}">Cancel</button>` : ""}
+              </div>
+            </div>
+            ${job.error ? `<div class="job-track-msg" style="color:#fca5a5">${escapeHtml(job.error)}</div>` : ""}
+            ${trackRows || `<div class="job-track-msg">${escapeHtml(job.message || "Preparing download...")}</div>`}
+          </div>`;
+      })
+      .join("");
+
+    $("jobsContainer").querySelectorAll("[data-cancel]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await fetch(`/api/jobs/${btn.dataset.cancel}/cancel`, { method: "POST" });
+        showToast("Cancelling download...");
+      });
+    });
+  }
+
+  let seqCounter = 1;
+  function connectSSE() {
+    const es = new EventSource("/api/events");
+    es.onmessage = (e) => {
+      try {
+        const data = JSON.parse(e.data);
+        if (data.type === "job_update" && data.job) {
+          data.job._seq = seqCounter++;
+          state.jobs[data.job.job_id] = data.job;
+          renderJobs();
+        } else if (data.type === "track_progress") {
+          const job = state.jobs[data.job_id];
+          if (job) {
+            job.status = "running";
+            if (!job.tracks) job.tracks = {};
+            const evt = data.event;
+            if (evt.stage === "resolving") {
+              job.message = evt.message;
+            } else {
+              job.tracks[String(evt.track_index || 0)] = evt;
+              job.total = Math.max(job.total || 1, evt.track_total || 1);
+              job.completed = Object.values(job.tracks).filter((t) => t.stage === "completed").length;
+              job.skipped = Object.values(job.tracks).filter((t) => t.stage === "skipped").length;
+              job.failed = Object.values(job.tracks).filter((t) => t.stage === "error").length;
+            }
+            renderJobs();
+          }
+        } else if (data.type === "job_done" && data.job) {
+          const prevSeq = state.jobs[data.job.job_id]?._seq || seqCounter++;
+          data.job._seq = prevSeq;
+          state.jobs[data.job.job_id] = data.job;
+          renderJobs();
+          loadLibraryCount();
+        }
+      } catch (_) {}
+    };
+    es.onerror = () => {
+      es.close();
+      setTimeout(connectSSE, 3000);
+    };
+  }
+
+  // Library & Tag Inspector
+  async function loadLibraryCount() {
+    try {
+      const r = await fetch("/api/library");
+      const d = await r.json();
+      $("libraryCountBadge").textContent = d.count || 0;
+    } catch (_) {}
+  }
+
+  async function loadLibrary() {
+    const q = $("librarySearch").value.trim();
+    const r = await fetch(`/api/library?q=${encodeURIComponent(q)}`);
+    const d = await r.json();
+    $("libraryCountBadge").textContent = d.count || 0;
+    $("libraryPathText").textContent = d.download_dir;
+
+    if (!d.tracks.length) {
+      $("libraryGrid").innerHTML = `<div class="empty-state" style="grid-column:1/-1">No downloaded songs found in "${escapeHtml(d.download_dir)}".</div>`;
+      return;
+    }
+
+    $("libraryGrid").innerHTML = d.tracks
+      .map((t) => {
+        const enc = encodeURIComponent(t.rel_path);
+        return `
+          <div class="lib-card">
+            <div class="lib-cover-wrap">
+              ${t.has_cover ? `<img src="/api/library/cover?rel_path=${enc}" alt="" loading="lazy" />` : `<svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.35)" stroke-width="1.6"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>`}
+              <span class="lib-format-tag">${escapeHtml(t.format)} ${t.bitrate_kbps ? "• " + t.bitrate_kbps + "k" : ""}</span>
+            </div>
+            <div class="lib-body">
+              <div class="lib-title" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</div>
+              <div class="lib-artist">${escapeHtml(t.artist || "Unknown Artist")}</div>
+              <div class="meta-chips">
+                ${t.genre ? `<span class="meta-chip">${escapeHtml(t.genre)}</span>` : ""}
+                ${t.publisher ? `<span class="meta-chip">${escapeHtml(t.publisher)}</span>` : ""}
+              </div>
+              <div class="lib-actions">
+                <button class="ghost-btn" data-play="${escapeHtml(t.rel_path)}" data-title="${escapeHtml(t.title)}" data-artist="${escapeHtml(t.artist)}" data-cover="${t.has_cover ? `/api/library/cover?rel_path=${enc}` : ""}">Play</button>
+                <button class="secondary-btn" data-tags="${escapeHtml(t.rel_path)}">Tags</button>
+                <button class="danger-btn" data-del="${escapeHtml(t.rel_path)}">Del</button>
+              </div>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    $("libraryGrid").querySelectorAll("[data-play]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("playerBar").classList.remove("hidden");
+        $("playerTitle").textContent = btn.dataset.title;
+        $("playerArtist").textContent = btn.dataset.artist || "Unknown Artist";
+        $("playerCover").src = btn.dataset.cover || "";
+        $("playerCover").classList.toggle("hidden", !btn.dataset.cover);
+        $("audioPlayer").src = `/api/library/audio?rel_path=${encodeURIComponent(btn.dataset.play)}`;
+        $("audioPlayer").play().catch(() => {});
+      });
+    });
+
+    $("libraryGrid").querySelectorAll("[data-tags]").forEach((btn) => {
+      btn.addEventListener("click", () => openTagModal(btn.dataset.tags));
+    });
+
+    $("libraryGrid").querySelectorAll("[data-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!confirm(`Delete "${btn.dataset.del}" from downloaded music?`)) return;
+        await fetch(`/api/library?rel_path=${encodeURIComponent(btn.dataset.del)}`, { method: "DELETE" });
+        showToast("Deleted song");
+        loadLibrary();
+      });
+    });
+  }
+
+  async function openTagModal(relPath) {
+    const r = await fetch(`/api/library/tags?rel_path=${encodeURIComponent(relPath)}`);
+    const t = await r.json();
+    const rows = [
+      ["Title", t.title],
+      ["Singer / Artist", t.artist],
+      ["Album Artist", t.album_artist],
+      ["Album", t.album],
+      ["Author / Composer", t.author],
+      ["Lyricist", t.lyricist],
+      ["Genre", t.genre],
+      ["Publisher / Label", t.publisher],
+      ["Copyright", t.copyright],
+      ["Year / Release Date", t.release_date || t.year],
+      ["Track Number", t.track_number],
+      ["Disc Number", t.disc_number],
+      ["ISRC", t.isrc],
+      ["Language", t.language],
+      ["Platform", t.platform],
+      ["Source URL", t.source_url],
+      ["Format / Quality", `${t.format} • ${t.bitrate_kbps} kbps • ${t.sample_rate} Hz • ${t.size_mb} MB`],
+      ["Cover Art (Template)", t.has_cover ? "Embedded inside audio file" : "None"],
+      ["Lyrics", t.has_lyrics ? "Embedded inside audio file" : "None"],
+      ["Filename", t.filename],
+    ];
+
+    $("tagModalBody").innerHTML = `
+      <div class="tag-grid">
+        ${rows.map(([k, v]) => `<div class="tag-key">${escapeHtml(k)}</div><div class="tag-val">${escapeHtml(v || "—")}</div>`).join("")}
+      </div>
+      ${t.lyrics_preview ? `<div class="lyrics-box">${escapeHtml(t.lyrics_preview)}…</div>` : ""}
+    `;
+    $("tagModal").classList.remove("hidden");
+  }
+
+  $("closeModalBtn").addEventListener("click", () => $("tagModal").classList.add("hidden"));
+  $("tagModal").querySelector(".modal-backdrop").addEventListener("click", () => $("tagModal").classList.add("hidden"));
+  $("refreshLibraryBtn").addEventListener("click", loadLibrary);
+  let searchTimer = null;
+  $("librarySearch").addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(loadLibrary, 220);
+  });
+
+  // Sunset Ember Live Visual Engine (Canvas Waves + Ember/Note Particles + Cursor Glow + Audio Equalizer)
+  const liveCanvas = $("liveCanvas");
+  const liveCtx = liveCanvas ? liveCanvas.getContext("2d") : null;
+  const cursorGlow = $("cursorGlow");
+  const eqWrap = $("eqVisualizer");
+  const audioEl = $("audioPlayer");
+  let liveEnabled = localStorage.getItem("sv_live_mode") !== "0";
+
+  function applyLiveMode() {
+    document.body.classList.toggle("live-enabled", liveEnabled);
+    const btn = $("liveToggleBtn");
+    const lbl = $("liveToggleLabel");
+    if (btn && lbl) {
+      btn.classList.toggle("active", liveEnabled);
+      lbl.textContent = liveEnabled ? "LIVE" : "STATIC";
+    }
+    if (!liveEnabled) {
+      if (liveCtx) liveCtx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
+      $("headphonesCursor")?.classList.remove("visible");
+      cursorGlow?.classList.remove("visible");
+    }
+  }
+
+  $("liveToggleBtn")?.addEventListener("click", () => {
+    liveEnabled = !liveEnabled;
+    localStorage.setItem("sv_live_mode", liveEnabled ? "1" : "0");
+    applyLiveMode();
+  });
+
+  // Soft cursor-follow ambient glow + Custom Headphones Music Cursor
+  const headphonesCursor = $("headphonesCursor");
+  document.addEventListener("mousemove", (e) => {
+    if (!liveEnabled) return;
+    if (cursorGlow) {
+      cursorGlow.style.left = `${e.clientX}px`;
+      cursorGlow.style.top = `${e.clientY}px`;
+      cursorGlow.classList.add("visible");
+    }
+    if (headphonesCursor) {
+      const overField = !!e.target.closest('input[type="text"], input[type="search"], textarea, select');
+      const overInteractive = !!e.target.closest("button, a, label, summary, .track-row, .folder-item, .chip");
+      headphonesCursor.style.left = `${e.clientX}px`;
+      headphonesCursor.style.top = `${e.clientY}px`;
+      headphonesCursor.classList.toggle("visible", !overField);
+      headphonesCursor.classList.toggle("hovering", overInteractive && !overField);
+    }
+  });
+  document.addEventListener("mousedown", () => {
+    headphonesCursor?.classList.add("pressing");
+  });
+  document.addEventListener("mouseup", () => {
+    headphonesCursor?.classList.remove("pressing");
+  });
+  document.addEventListener("mouseleave", () => {
+    cursorGlow?.classList.remove("visible");
+    headphonesCursor?.classList.remove("visible");
+  });
+
+  // Build 22 equalizer bars
+  const eqBars = [];
+  if (eqWrap) {
+    for (let i = 0; i < 22; i++) {
+      const bar = document.createElement("div");
+      bar.className = "eq-bar";
+      eqWrap.appendChild(bar);
+      eqBars.push(bar);
+    }
+  }
+
+  // Web Audio API real-time analyser for the Library player
+  let audioCtx = null;
+  let analyser = null;
+  let freqData = null;
+
+  function initAudioAnalyser() {
+    if (audioCtx || !audioEl) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audioCtx = new AC();
+      const src = audioCtx.createMediaElementSource(audioEl);
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 64;
+      src.connect(analyser);
+      analyser.connect(audioCtx.destination);
+      freqData = new Uint8Array(analyser.frequencyBinCount);
+    } catch (_) {}
+  }
+
+  audioEl?.addEventListener("play", () => {
+    initAudioAnalyser();
+    if (audioCtx && audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+  });
+
+  // Floating subtle ember light & musical note particles
+  const particles = Array.from({ length: 30 }, (_, i) => ({
+    x: Math.random(),
+    y: Math.random(),
+    r: 1.4 + Math.random() * 2.4,
+    vx: (Math.random() - 0.5) * 0.00022,
+    vy: -0.00016 - Math.random() * 0.00038,
+    note: i % 6 === 0,
+    phase: Math.random() * Math.PI * 2,
+  }));
+
+  function resizeLiveCanvas() {
+    if (!liveCanvas || !liveCtx) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    liveCanvas.width = Math.floor(window.innerWidth * dpr);
+    liveCanvas.height = Math.floor(window.innerHeight * dpr);
+    liveCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener("resize", resizeLiveCanvas);
+  resizeLiveCanvas();
+  applyLiveMode();
+
+  let animT = 0;
+  function animateLive() {
+    if (liveEnabled && liveCtx) {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      liveCtx.clearRect(0, 0, w, h);
+      animT += 0.018;
+
+      // Flowing Sunset Ember waveform ribbons at bottom
+      const ribbons = [
+        { color: "rgba(255, 106, 0, 0.10)", yFrac: 0.85, amp: 18, speed: 1.0, phase: 0 },
+        { color: "rgba(255, 183, 3, 0.07)", yFrac: 0.90, amp: 14, speed: 1.3, phase: 1.6 },
+      ];
+      for (const rb of ribbons) {
+        liveCtx.beginPath();
+        const baseY = h * rb.yFrac;
+        for (let x = 0; x <= w; x += 18) {
+          const y =
+            baseY +
+            Math.sin(x * 0.005 + animT * rb.speed + rb.phase) * rb.amp +
+            Math.cos(x * 0.012 - animT * 0.7) * (rb.amp * 0.45);
+          if (x === 0) liveCtx.moveTo(x, y);
+          else liveCtx.lineTo(x, y);
+        }
+        liveCtx.lineTo(w, h);
+        liveCtx.lineTo(0, h);
+        liveCtx.closePath();
+        liveCtx.fillStyle = rb.color;
+        liveCtx.fill();
+      }
+
+      // Subtle floating ember sparks & music notes
+      liveCtx.fillStyle = "rgba(255, 150, 75, 0.45)";
+      liveCtx.font = "13px sans-serif";
+      for (const p of particles) {
+        p.x += p.vx;
+        p.y += p.vy;
+        if (p.y < -0.04) { p.y = 1.04; p.x = Math.random(); }
+        if (p.x < -0.04) p.x = 1.04;
+        if (p.x > 1.04) p.x = -0.04;
+        liveCtx.globalAlpha = Math.max(0.06, 0.22 + 0.24 * Math.sin(animT * 1.4 + p.phase));
+        if (p.note) {
+          liveCtx.fillText("♪", p.x * w, p.y * h);
+        } else {
+          liveCtx.beginPath();
+          liveCtx.arc(p.x * w, p.y * h, p.r, 0, Math.PI * 2);
+          liveCtx.fill();
+        }
+      }
+      liveCtx.globalAlpha = 1;
+    }
+
+    // Equalizer update (real Web Audio API data when playing)
+    if (eqBars.length) {
+      const playing = audioEl && !audioEl.paused && !audioEl.ended;
+      if (playing && analyser && freqData) {
+        analyser.getByteFrequencyData(freqData);
+        for (let i = 0; i < eqBars.length; i++) {
+          const val = freqData[i % freqData.length] || 0;
+          const hPx = Math.max(4, Math.round((val / 255) * 30));
+          eqBars[i].style.height = `${hPx}px`;
+        }
+      } else if (playing && liveEnabled) {
+        for (let i = 0; i < eqBars.length; i++) {
+          const wave = Math.sin(animT * 4.5 + i * 0.5) * 0.5 + 0.5;
+          eqBars[i].style.height = `${Math.round(5 + wave * 18)}px`;
+        }
+      } else {
+        for (let i = 0; i < eqBars.length; i++) {
+          eqBars[i].style.height = liveEnabled ? `${Math.round(4 + (Math.sin(animT * 1.5 + i * 0.4) * 0.5 + 0.5) * 4)}px` : "4px";
+        }
+      }
+    }
+
+    requestAnimationFrame(animateLive);
+  }
+  animateLive();
+
+  // Boot
+  (async () => {
+    await loadConfig();
+    await loadJobs();
+    await loadLibraryCount();
+    connectSSE();
+  })();
+})();

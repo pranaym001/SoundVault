@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PM SoundVault — Universal Music & Playlist Downloader</title>
+  <link rel="icon" type="image/png" href="/static/pm-logo.png" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body class="live-enabled">
+  <!-- Sunset Ember Live Background Layers -->
+  <div class="bg-orb orb-1" aria-hidden="true"></div>
+  <div class="bg-orb orb-2" aria-hidden="true"></div>
+  <div class="bg-orb orb-3" aria-hidden="true"></div>
+  <canvas id="liveCanvas" class="live-canvas" aria-hidden="true"></canvas>
+  <div id="cursorGlow" class="cursor-glow" aria-hidden="true"></div>
+  <div id="headphonesCursor" class="headphones-cursor" aria-hidden="true">
+    <svg viewBox="0 0 36 36" width="26" height="26" fill="none">
+      <defs>
+        <linearGradient id="svRoseLotusGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#ffd6e8"/>
+          <stop offset="55%" stop-color="#ff6b9d"/>
+          <stop offset="100%" stop-color="#ff8c42"/>
+        </linearGradient>
+      </defs>
+      <path d="M18 27C10 27 4 21 5 14c5 0 9.5 3.5 13 9z" fill="#1a0d16" stroke="url(#svRoseLotusGrad)" stroke-width="1.8" stroke-linejoin="round"/>
+      <path d="M18 27c8 0 14-6 13-13-5 0-9.5 3.5-13 9z" fill="#1a0d16" stroke="url(#svRoseLotusGrad)" stroke-width="1.8" stroke-linejoin="round"/>
+      <path d="M18 27C11 23 9 14 11.5 8c3.5 3 5.5 7 6.5 12z" fill="rgba(255,107,157,0.38)" stroke="url(#svRoseLotusGrad)" stroke-width="1.8" stroke-linejoin="round"/>
+      <path d="M18 27c7-4 9-13 6.5-19-3.5 3-5.5 7-6.5 12z" fill="rgba(255,107,157,0.38)" stroke="url(#svRoseLotusGrad)" stroke-width="1.8" stroke-linejoin="round"/>
+      <path d="M18 27C13 21 13 11 18 4c5 7 5 17 0 23z" fill="url(#svRoseLotusGrad)" stroke="#fff0f6" stroke-width="1.2" stroke-linejoin="round"/>
+      <circle cx="18" cy="24.5" r="2" fill="#fff6d6"/>
+      <path d="M11 29c4.5 2 9.5 2 14 0" stroke="#ffb703" stroke-width="1.8" stroke-linecap="round"/>
+    </svg>
+  </div>
+
+  <div class="app-shell">
+    <!-- Top Navigation -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo pm-logo">
+          <img src="/static/pm-logo.png" alt="PM Logo" class="brand-logo-img" />
+        </div>
+        <div>
+          <h1>SoundVault</h1>
+          <p class="subtitle">Universal Songs &amp; Playlist Downloader</p>
+        </div>
+      </div>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab-btn active" data-tab="downloader" role="tab" aria-selected="true">Downloader</button>
+        <button class="tab-btn" data-tab="library" role="tab" aria-selected="false">
+          Library <span id="libraryCountBadge" class="pill-count">0</span>
+        </button>
+      </nav>
+
+      <div class="folder-actions">
+        <button id="liveToggleBtn" class="live-pill active" title="Toggle live animations (Static mode saves battery)">
+          <span class="live-dot"></span>
+          <span id="liveToggleLabel">LIVE</span>
+        </button>
+        <button id="chooseFolderBtn" class="secondary-btn" title="Choose where to save songs/playlists on your device">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+          </svg>
+          <span id="folderLabel">Choose Save Folder</span>
+        </button>
+        <button id="openFolderBtn" class="ghost-btn" title="Open currently selected save folder">Open</button>
+      </div>
+    </header>
+
+    <!-- Supported platforms strip -->
+    <div id="platformStrip" class="platform-strip"></div>
+
+    <!-- DOWNLOADER TAB -->
+    <main id="tab-downloader" class="tab-panel active">
+      <section class="glass-card hero-card">
+        <div class="input-header">
+          <label for="urlInput">Paste a song link, playlist link, or type a song name</label>
+          <span id="detectedBadge" class="detected-badge hidden"></span>
+        </div>
+
+        <div class="url-bar">
+          <input
+            id="urlInput"
+            type="text"
+            placeholder="https://open.spotify.com/..., https://music.youtube.com/..., https://www.jiosaavn.com/..., https://gaana.com/..."
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button id="pasteBtn" class="icon-btn" title="Paste from clipboard">Paste</button>
+          <button id="previewBtn" class="secondary-btn">Preview</button>
+          <button id="downloadBtn" class="primary-btn">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+            Download
+          </button>
+        </div>
+
+        <!-- Quality & Format Customization -->
+        <div class="options-grid">
+          <div class="option-block">
+            <span class="option-label">Audio Format</span>
+            <div id="formatChips" class="chip-group"></div>
+          </div>
+
+          <div class="option-block">
+            <span class="option-label">Audio Quality / Bitrate</span>
+            <div id="qualityChips" class="chip-group"></div>
+          </div>
+
+          <div class="option-block compact">
+            <span class="option-label">Sample Rate</span>
+            <select id="sampleRateSelect" class="styled-select">
+              <option value="">Auto (Source)</option>
+              <option value="48000">48 kHz</option>
+              <option value="44100">44.1 kHz (CD)</option>
+            </select>
+          </div>
+
+          <div class="option-block compact">
+            <span class="option-label">Parallel Downloads</span>
+            <select id="concurrencySelect" class="styled-select">
+              <option value="1">1 song at a time</option>
+              <option value="2">2 concurrent</option>
+              <option value="3" selected>3 concurrent</option>
+              <option value="4">4 concurrent</option>
+              <option value="5">5 concurrent</option>
+              <option value="6">6 concurrent</option>
+              <option value="7">7 concurrent</option>
+              <option value="8">8 concurrent</option>
+              <option value="9">9 concurrent</option>
+              <option value="10">10 concurrent</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Metadata & Extra Options -->
+        <details class="advanced-panel" open>
+          <summary>Metadata &amp; Save Options</summary>
+          <div class="toggles-grid">
+            <label class="toggle-item">
+              <input type="checkbox" id="optAskLocation" checked />
+              <span>Ask where to save before downloading <em>(local folder picker)</em></span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="optEnrich" checked />
+              <span>Auto-enrich metadata <em>(genre, author, publisher, ISRC)</em></span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="optCover" checked />
+              <span>Embed cover art <em>(song template image)</em></span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="optLyrics" checked />
+              <span>Fetch &amp; embed lyrics</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="optNormalize" />
+              <span>Normalize loudness <em>(-14 LUFS)</em></span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="optSkipExisting" checked />
+              <span>Skip already downloaded songs</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="optSubfolder" />
+              <span>Put playlists in a subfolder</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="optM3u" />
+              <span>Create .m3u playlist file</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="optJsonSidecar" />
+              <span>Save .json metadata sidecar</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="optSaveCoverFile" />
+              <span>Save .jpg cover template beside song</span>
+            </label>
+          </div>
+        </details>
+      </section>
+
+      <!-- Preview Panel (hidden until Preview clicked) -->
+      <section id="previewSection" class="glass-card hidden">
+        <div class="preview-header">
+          <img id="previewCover" class="preview-cover" alt="Cover" />
+          <div class="preview-meta">
+            <span id="previewPlatform" class="mini-badge"></span>
+            <h2 id="previewTitle"></h2>
+            <p id="previewSub"></p>
+          </div>
+          <div class="preview-actions">
+            <button id="selectAllBtn" class="ghost-btn">Select All</button>
+            <button id="deselectAllBtn" class="ghost-btn">Clear</button>
+            <button id="downloadSelectedBtn" class="primary-btn">Download Selected</button>
+          </div>
+        </div>
+        <div id="previewTracks" class="track-list"></div>
+      </section>
+
+      <!-- Live Queue & Progress -->
+      <section class="glass-card">
+        <div class="section-header">
+          <h2>Download Queue</h2>
+          <button id="clearJobsBtn" class="ghost-btn">Clear Finished</button>
+        </div>
+        <div id="jobsContainer" class="jobs-container">
+          <div class="empty-state">
+            No downloads yet. Paste any Spotify, YouTube Music, JioSaavn, Gaana, Apple Music, Deezer, or SoundCloud link above to begin.
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- LIBRARY TAB -->
+    <main id="tab-library" class="tab-panel">
+      <section class="glass-card">
+        <div class="section-header">
+          <div>
+            <h2>Downloaded Music Library</h2>
+            <p class="muted" id="libraryPathText"></p>
+          </div>
+          <div class="library-controls">
+            <input id="librarySearch" type="search" class="styled-input" placeholder="Search title, singer, genre, publisher..." />
+            <button id="refreshLibraryBtn" class="secondary-btn">Refresh</button>
+          </div>
+        </div>
+
+        <div id="playerBar" class="player-bar hidden">
+          <img id="playerCover" class="player-cover" alt="Now playing" />
+          <div class="player-info">
+            <strong id="playerTitle"></strong>
+            <span id="playerArtist"></span>
+          </div>
+          <div id="eqVisualizer" class="eq-visualizer" aria-hidden="true"></div>
+          <audio id="audioPlayer" controls crossorigin="anonymous"></audio>
+        </div>
+
+        <div id="libraryGrid" class="library-grid"></div>
+      </section>
+    </main>
+
+    <!-- Footer -->
+    <footer class="site-footer">
+      <p>
+        &copy; 2027 PM SoundVault &middot; Developed by
+        <a href="https://github.com/pranaym001" target="_blank" rel="noopener noreferrer" class="footer-link">pranaym001</a>
+      </p>
+    </footer>
+  </div>
+
+  <!-- Save Folder Browser Modal -->
+  <div id="folderModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content glass-card folder-modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="folderModalTitle">Choose Where to Save</h3>
+          <p class="muted" id="folderModalSub">Select a folder on your device for this download</p>
+        </div>
+        <button id="closeFolderModalBtn" class="icon-btn" aria-label="Close">Close</button>
+      </div>
+
+      <div id="folderRoots" class="folder-roots"></div>
+
+      <div class="folder-path-bar">
+        <button id="folderUpBtn" class="ghost-btn" title="Go to parent folder">↑ Up</button>
+        <input id="folderPathInput" type="text" class="styled-input" placeholder="Paste or type a folder path..." spellcheck="false" />
+        <button id="folderGoBtn" class="ghost-btn">Go</button>
+      </div>
+
+      <div id="folderList" class="folder-list"></div>
+
+      <div class="folder-new-row">
+        <input id="newFolderNameInput" type="text" class="styled-input" placeholder="New folder name (optional)..." />
+        <button id="createFolderBtn" class="ghost-btn">+ New Folder</button>
+      </div>
+
+      <div class="folder-modal-footer">
+        <button id="nativePickerBtn" class="ghost-btn" title="Try native Windows dialog">Windows Dialog</button>
+        <div class="folder-footer-right">
+          <button id="cancelFolderBtn" class="ghost-btn">Cancel</button>
+          <button id="confirmFolderBtn" class="primary-btn">Save Here</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Metadata Tag Inspector Modal -->
+  <div id="tagModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content glass-card">
+      <div class="modal-header">
+        <h3>Embedded Metadata Inspector</h3>
+        <button id="closeModalBtn" class="icon-btn" aria-label="Close">Close</button>
+      </div>
+      <div id="tagModalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
