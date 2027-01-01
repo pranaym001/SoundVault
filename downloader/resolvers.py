@@ -1292,26 +1292,72 @@ def resolve_with_ytdlp(url: str, platform: str | None = None) -> PlaylistInfo:
 
 
 def resolve_search(query: str) -> PlaylistInfo:
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "extract_flat": True,
-        "skip_download": True,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(f"ytsearch1:{query}", download=False)
-    entries = [e for e in (info.get("entries") or []) if e]
-    if not entries:
-        raise ValueError(f"No songs found matching '{query}'.")
-    track = _ytdlp_entry_to_track(entries[0], "youtube_music")
+    """Resolve a plain song name query across JioSaavn (cloud-safe) and YouTube."""
+    # 1. Try JioSaavn public API first (returns rich metadata, studio cover art, zero bot checks)
+    try:
+        r = requests.get(
+            "https://www.jiosaavn.com/api.php"
+            f"?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0"
+            f"&q={quote_plus(query)}&n=3",
+            headers=HTTP_HEADERS,
+            timeout=10,
+        )
+        if r.status_code == 200:
+            items = r.json().get("results") or []
+            if items:
+                track = _saavn_song_to_track(items[0])
+                if track.source_url:
+                    track.direct_audio_url = track.source_url
+                return PlaylistInfo(
+                    title=track.title,
+                    platform="jiosaavn",
+                    source_url=track.source_url,
+                    kind="search",
+                    cover_url=track.cover_url,
+                    author=track.artist_display,
+                    tracks=[track],
+                )
+    except Exception:
+        pass
+
+    # 2. Try YouTube search
+    try:
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": True,
+            "skip_download": True,
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(f"ytsearch1:{query}", download=False)
+        entries = [e for e in (info.get("entries") or []) if e]
+        if entries:
+            track = _ytdlp_entry_to_track(entries[0], "youtube_music")
+            return PlaylistInfo(
+                title=track.title,
+                platform="youtube_music",
+                source_url=track.source_url,
+                kind="search",
+                cover_url=track.cover_url,
+                author=track.artist_display,
+                tracks=[track],
+            )
+    except Exception:
+        pass
+
+    # 3. Last resort: return a synthetic TrackInfo so engine.py tries ALL backup services
+    fallback_track = TrackInfo(
+        title=query.strip(),
+        artists=[],
+        platform="search",
+        search_query=query.strip(),
+    )
     return PlaylistInfo(
-        title=track.title,
-        platform="youtube_music",
-        source_url=track.source_url,
+        title=query.strip(),
+        platform="search",
+        source_url="",
         kind="search",
-        cover_url=track.cover_url,
-        author=track.artist_display,
-        tracks=[track],
+        tracks=[fallback_track],
     )
 
 

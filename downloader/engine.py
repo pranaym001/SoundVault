@@ -268,6 +268,88 @@ def _find_dailymotion_matches(track: TrackInfo, max_results: int = 3) -> list[st
     return [url for _, url in scored[:max_results]]
 
 
+def _find_hearthis_matches(track: TrackInfo, max_results: int = 2) -> list[str]:
+    """Search HearThisAt (public API + native yt-dlp extractor, non-DRM, zero bot check)."""
+    clean_title = _clean_search_title(track.title)
+    artist = track.artists[0] if track.artists else ""
+    query = f"{clean_title} {artist}".strip()
+    if not query:
+        return []
+    try:
+        r = requests.get(
+            f"https://api-v2.hearthis.at/search/?t={quote_plus(query)}&count=6",
+            headers=HTTP_HEADERS,
+            timeout=10,
+        )
+        if r.status_code != 200:
+            return []
+        items = r.json() if isinstance(r.json(), list) else []
+    except Exception:
+        return []
+
+    scored: list[tuple[float, str]] = []
+    for item in items:
+        url = str(item.get("uri") or item.get("permalink_url") or "").strip()
+        if not url:
+            continue
+        dur = int(item.get("duration") or 0) or None
+        if dur is not None and (dur < 45 or dur > 720):
+            continue
+        user_obj = item.get("user") or {}
+        sc = _score_candidate(
+            track,
+            str(item.get("title") or ""),
+            str(user_obj.get("username") or ""),
+            dur,
+            min_duration=45,
+        )
+        if sc >= 35:
+            scored.append((sc, url))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [url for _, url in scored[:max_results]]
+
+
+def _find_archive_matches(track: TrackInfo, max_results: int = 2) -> list[str]:
+    """Search Internet Archive (public non-DRM audio items)."""
+    clean_title = _clean_search_title(track.title)
+    if not clean_title:
+        return []
+    safe_title = clean_title.replace('"', "")
+    try:
+        r = requests.get(
+            "https://archive.org/advancedsearch.php",
+            params={
+                "q": f'title:("{safe_title}") AND mediatype:audio',
+                "fl[]": ["identifier", "title"],
+                "rows": 5,
+                "output": "json",
+            },
+            headers=HTTP_HEADERS,
+            timeout=10,
+        )
+        if r.status_code != 200:
+            return []
+        docs = (r.json().get("response") or {}).get("docs") or []
+    except Exception:
+        return []
+
+    urls: list[str] = []
+    t_norm = _norm(clean_title)
+    for doc in docs:
+        ident = str(doc.get("identifier") or "").strip()
+        doc_title = str(doc.get("title") or "")
+        dt_norm = _norm(doc_title)
+        if not ident:
+            continue
+        if re.search(r"\b(nonstop|mashup|jukebox|hits\s+20\d\d|karaoke|instrumental|podcast)\b", doc_title, re.I):
+            continue
+        if t_norm and t_norm in dt_norm:
+            urls.append(f"https://archive.org/details/{ident}")
+        if len(urls) >= max_results:
+            break
+    return urls
+
+
 def _find_soundcloud_matches(track: TrackInfo, max_results: int = 4) -> list[str]:
     """Search SoundCloud across cleaned title + artists and skip 30-second Go+ DRM previews."""
     clean_title = _clean_search_title(track.title)
@@ -652,7 +734,15 @@ def download_single_track(
         sc_matches = _find_soundcloud_matches(track, max_results=4)
         for s_i, sc_url in enumerate(sc_matches):
             attempts.append((f"SoundCloud non-DRM match #{s_i + 1}", sc_url, {"format": "bestaudio/best"}))
-        # Dailymotion REST API fallback (tried only if SoundCloud also misses)
+        # HearThisAt public search API (native yt-dlp extractor, zero DRM)
+        ht_matches = _find_hearthis_matches(track, max_results=2)
+        for h_i, ht_url in enumerate(ht_matches):
+            attempts.append((f"HearThisAt audio #{h_i + 1}", ht_url, {"format": "bestaudio/best"}))
+        # Internet Archive public audio fallback (zero DRM)
+        ia_matches = _find_archive_matches(track, max_results=2)
+        for a_i, ia_url in enumerate(ia_matches):
+            attempts.append((f"Internet Archive audio #{a_i + 1}", ia_url, {"format": "bestaudio/best"}))
+        # Dailymotion REST API fallback (tried last)
         dm_matches = _find_dailymotion_matches(track, max_results=2)
         for d_i, dm_url in enumerate(dm_matches):
             attempts.append((f"Dailymotion studio match #{d_i + 1}", dm_url, {"format": "bestaudio/best"}))
@@ -837,16 +927,32 @@ def download_playlist_or_track(
         for i, track in enumerate(tracks):
             if cancel_event and cancel_event.is_set():
                 break
-            res = download_single_track(
-                track=track,
-                options=opts,
-                target_dir=target_dir,
-                progress_cb=progress_cb,
-                cancel_event=cancel_event,
-                job_id=jid,
-                track_index=i,
-                track_total=total,
-            )
+            try:
+                res = download_single_track(
+                    track=track,
+                    options=opts,
+                    target_dir=target_dir,
+                    progress_cb=progress_cb,
+                    cancel_event=cancel_event,
+                    job_id=jid,
+                    track_index=i,
+                    track_total=total,
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+                if progress_cb:
+                    progress_cb({
+                        "job_id": jid,
+                        "track_index": i,
+                        "track_total": total,
+                        "title": track.title,
+                        "artist": track.artist_display,
+                        "platform": track.platform,
+                        "stage": "error",
+                        "percent": 0,
+                        "message": f"Skipped after error: {err_msg}",
+                    })
+                res = {"status": "error", "title": track.title, "artist": track.artist_display, "error": err_msg}
             results.append(res)
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -867,7 +973,24 @@ def download_playlist_or_track(
             ordered: dict[int, dict[str, Any]] = {}
             for fut in as_completed(futures):
                 idx = futures[fut]
-                ordered[idx] = fut.result()
+                try:
+                    ordered[idx] = fut.result()
+                except Exception as exc:
+                    t = tracks[idx]
+                    err_msg = str(exc)
+                    if progress_cb:
+                        progress_cb({
+                            "job_id": jid,
+                            "track_index": idx,
+                            "track_total": total,
+                            "title": t.title,
+                            "artist": t.artist_display,
+                            "platform": t.platform,
+                            "stage": "error",
+                            "percent": 0,
+                            "message": f"Skipped after error: {err_msg}",
+                        })
+                    ordered[idx] = {"status": "error", "title": t.title, "artist": t.artist_display, "error": err_msg}
             results = [ordered[i] for i in sorted(ordered.keys())]
 
     m3u_path: Path | None = None
