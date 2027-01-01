@@ -249,52 +249,93 @@
 
   // Client-side local folder handle (used in cloud/Vercel mode via File System Access API)
   const savedAutoDownloads = new Set();
+  const savedTrackStates = {}; // trackKey -> "saving" | "saved" | "failed"
+
+  function _trackSaveKey(jobId, trackIndex) {
+    return `${jobId || ""}:${trackIndex}`;
+  }
+
   async function pickBrowserFolderHandle() {
     if (typeof window.showDirectoryPicker !== "function") return null;
     try {
-      const handle = await window.showDirectoryPicker({ mode: "readwrite" });
+      const handle = await window.showDirectoryPicker({
+        id: "soundvault-save-dir",
+        mode: "readwrite",
+        startIn: "music",
+      });
+      if (handle.requestPermission) {
+        const perm = await handle.requestPermission({ mode: "readwrite" });
+        if (perm !== "granted") {
+          showToast("Folder write permission denied.");
+          return "cancelled";
+        }
+      }
       state.localDirHandle = handle;
       $("folderLabel").textContent = handle.name || "Selected Folder";
-      $("chooseFolderBtn").title = `Saving to local folder: ${handle.name}`;
-      showToast(`Selected folder: ${handle.name}`);
+      $("chooseFolderBtn").title = `Saving whole playlist to: ${handle.name}`;
       return handle;
     } catch (err) {
       if (err && err.name === "AbortError") return "cancelled";
+      showToast(`Folder picker error: ${err.message || err}`);
       return null;
     }
   }
 
+  async function _fetchWithRetry(url, retries = 3) {
+    let lastErr = null;
+    for (let i = 0; i < retries; i++) {
+      try {
+        const resp = await fetch(url);
+        if (resp.ok) return resp;
+        lastErr = new Error(`HTTP ${resp.status}`);
+      } catch (e) {
+        lastErr = e;
+      }
+      await new Promise((r) => setTimeout(r, 600 * (i + 1)));
+    }
+    throw lastErr || new Error("Download failed");
+  }
+
   async function saveCompletedTrackToDevice(evt) {
     if (!evt || !evt.rel_path || !state.isCloud) return;
-    const key = `${evt.job_id || ""}:${evt.track_index}:${evt.rel_path}`;
-    if (savedAutoDownloads.has(key)) return;
-    savedAutoDownloads.add(key);
+    const tKey = _trackSaveKey(evt.job_id, evt.track_index);
+    const dedupKey = `${tKey}:${evt.rel_path}`;
+    if (savedAutoDownloads.has(dedupKey)) return;
+    savedAutoDownloads.add(dedupKey);
 
     const url = `/api/library/download?rel_path=${encodeURIComponent(evt.rel_path)}`;
     const filename = evt.filename || evt.rel_path.split("/").pop() || "song.mp3";
 
     if (state.localDirHandle) {
+      savedTrackStates[tKey] = "saving";
+      renderJobs();
       try {
-        const resp = await fetch(url);
-        if (!resp.ok) throw new Error("fetch failed");
+        const resp = await _fetchWithRetry(url, 3);
         const blob = await resp.blob();
         const fileHandle = await state.localDirHandle.getFileHandle(filename, { create: true });
         const writable = await fileHandle.createWritable();
         await writable.write(blob);
         await writable.close();
-        showToast(`Saved "${filename}" to ${state.localDirHandle.name}`);
+        savedTrackStates[tKey] = "saved";
+        renderJobs();
         return;
-      } catch (_) {
-        // Fallback to normal browser download if folder permission expired
+      } catch (err) {
+        savedTrackStates[tKey] = "failed";
+        showToast(`Could not auto-save "${filename}" — click Save ↓ to retry.`);
+        renderJobs();
+        return;
       }
     }
 
+    // Fallback when browser doesn't support showDirectoryPicker() (e.g. Firefox / iOS Safari)
     const a = document.createElement("a");
     a.href = url;
     a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
+    savedTrackStates[tKey] = "saved";
+    renderJobs();
   }
 
   $("chooseFolderBtn").addEventListener("click", () => {
@@ -497,27 +538,27 @@
 
     try {
       let selectedDir = state.downloadDir || null;
-      if ($("optAskLocation").checked) {
-        if (state.isCloud) {
-          if (typeof window.showDirectoryPicker === "function") {
+      if (state.isCloud) {
+        if (typeof window.showDirectoryPicker === "function") {
+          if ($("optAskLocation").checked || !state.localDirHandle) {
             const handle = await pickBrowserFolderHandle();
             if (handle === "cancelled") {
               showToast("Download cancelled — no save folder chosen.");
               return;
             }
           }
-        } else {
-          const label = usePreviewSelection && state.preview?.title ? `"${state.preview.title}"` : "this download";
-          const picked = await promptChooseFolder(
-            "Choose Where to Save",
-            `Select a local folder to save ${label}`
-          );
-          if (!picked) {
-            showToast("Download cancelled — no save folder chosen.");
-            return;
-          }
-          selectedDir = picked;
         }
+      } else if ($("optAskLocation").checked) {
+        const label = usePreviewSelection && state.preview?.title ? `"${state.preview.title}"` : "this download";
+        const picked = await promptChooseFolder(
+          "Choose Where to Save",
+          `Select a local folder to save ${label}`
+        );
+        if (!picked) {
+          showToast("Download cancelled — no save folder chosen.");
+          return;
+        }
+        selectedDir = picked;
       }
 
       const body = { url, output_dir: selectedDir, ...collectOptions() };
@@ -539,8 +580,12 @@
       if (!res.ok) return showToast(data.detail || "Could not start download.");
       if (data.status === "already_running") {
         showToast("Already downloading in your queue!");
+      } else if (state.isCloud && state.localDirHandle) {
+        showToast(`Download started! Saving every song automatically to "${state.localDirHandle.name}"`);
+      } else if (state.isCloud) {
+        showToast("Download started! Songs will download automatically when ready.");
       } else {
-        showToast(state.isCloud ? "Processing on server — click 'Save ↓' when each song finishes!" : `Download started! Saving to ${selectedDir || "selected folder"}`);
+        showToast(`Download started! Saving to ${selectedDir || "selected folder"}`);
       }
     } finally {
       setTimeout(() => {
@@ -596,6 +641,18 @@
               .filter(Boolean)
               .map((c) => `<span class="meta-chip">${escapeHtml(c)}</span>`)
               .join("");
+            const tSaveState = savedTrackStates[_trackSaveKey(job.job_id, t.track_index)];
+            const showManualSave =
+              state.isCloud &&
+              (t.stage === "completed" || t.stage === "skipped") &&
+              t.rel_path &&
+              (!state.localDirHandle || tSaveState === "failed");
+            const badgeText =
+              tSaveState === "saved"
+                ? `SAVED TO ${state.localDirHandle ? state.localDirHandle.name.toUpperCase() : "DEVICE"} ✓`
+                : tSaveState === "saving"
+                  ? "SAVING..."
+                  : t.stage || "working";
             return `
               <div class="job-track-item">
                 <div class="job-track-row">
@@ -605,11 +662,11 @@
                   </div>
                   <div style="display:flex;align-items:center;gap:6px;">
                     ${
-                      (t.stage === "completed" || t.stage === "skipped") && t.rel_path
+                      showManualSave
                         ? `<a class="ghost-btn" style="padding:2px 9px;font-size:0.72rem;text-decoration:none;" href="/api/library/download?rel_path=${encodeURIComponent(t.rel_path)}" download>Save ↓</a>`
                         : ""
                     }
-                    <span class="status-badge status-${escapeHtml(t.stage || "running")}">${escapeHtml(t.stage || "working")}</span>
+                    <span class="status-badge status-${escapeHtml(tSaveState === "saved" ? "completed" : t.stage || "running")}">${escapeHtml(badgeText)}</span>
                   </div>
                 </div>
                 <div class="progress-bar"><div class="progress-fill" style="width:${Math.min(100, t.percent || 0)}%"></div></div>
@@ -656,7 +713,24 @@
           state.jobs[data.job.job_id] = data.job;
           renderJobs();
         } else if (data.type === "track_progress") {
-          const job = state.jobs[data.job_id];
+          let job = state.jobs[data.job_id];
+          if (!job) {
+            job = {
+              job_id: data.job_id,
+              title: data.event?.title || "Download",
+              platform: data.event?.platform || "generic",
+              format: state.audioFormat.toUpperCase(),
+              quality: state.quality,
+              status: "running",
+              tracks: {},
+              total: data.event?.track_total || 1,
+              completed: 0,
+              skipped: 0,
+              failed: 0,
+              _seq: seqCounter++,
+            };
+            state.jobs[data.job_id] = job;
+          }
           if (job) {
             job.status = "running";
             if (!job.tracks) job.tracks = {};
@@ -669,7 +743,7 @@
               job.completed = Object.values(job.tracks).filter((t) => t.stage === "completed").length;
               job.skipped = Object.values(job.tracks).filter((t) => t.stage === "skipped").length;
               job.failed = Object.values(job.tracks).filter((t) => t.stage === "error").length;
-              if (state.isCloud && evt.stage === "completed" && evt.rel_path) {
+              if (state.isCloud && (evt.stage === "completed" || evt.stage === "skipped") && evt.rel_path) {
                 saveCompletedTrackToDevice(evt);
               }
             }
