@@ -611,14 +611,101 @@
     await loadJobs();
   });
 
-  // Live jobs via SSE
-  async function loadJobs() {
-    const r = await fetch("/api/jobs");
-    const d = await r.json();
-    state.jobs = {};
-    for (const j of d.jobs) state.jobs[j.job_id] = j;
-    renderJobs();
+  // Background-tab resilience: live tab title, Web Lock, periodic sync & auto-save catch-up
+  let activeEventSource = null;
+  let releaseWebLock = null;
+  let webLockPending = false;
+
+  function hasActiveJobs() {
+    return Object.values(state.jobs).some((j) => j.status === "queued" || j.status === "running");
   }
+
+  function syncBackgroundGuards() {
+    const active = Object.values(state.jobs).filter((j) => j.status === "queued" || j.status === "running");
+    if (active.length) {
+      const done = active.reduce((acc, j) => acc + (j.completed || 0) + (j.skipped || 0), 0);
+      const tot = active.reduce((acc, j) => acc + (j.total || 1), 0);
+      document.title = `(${done}/${tot}) SoundVault`;
+
+      // Hold a Web Lock so Chrome/Edge Memory Saver won't freeze/discard this background tab
+      if (!releaseWebLock && !webLockPending && navigator.locks && typeof navigator.locks.request === "function") {
+        webLockPending = true;
+        navigator.locks.request("soundvault-active-download", () => new Promise((resolve) => {
+          webLockPending = false;
+          if (!hasActiveJobs()) {
+            resolve();
+            return;
+          }
+          releaseWebLock = resolve;
+        })).catch(() => {
+          webLockPending = false;
+        });
+      }
+    } else {
+      document.title = "SoundVault";
+      if (releaseWebLock) {
+        releaseWebLock();
+        releaseWebLock = null;
+      }
+    }
+  }
+
+  function processCompletedTracksForAutoSave(job) {
+    if (!state.isCloud || !job || !job.tracks) return;
+    for (const evt of Object.values(job.tracks)) {
+      if ((evt.stage === "completed" || evt.stage === "skipped") && evt.rel_path) {
+        const normalized = evt.job_id && evt.track_total
+          ? evt
+          : { ...evt, job_id: evt.job_id || job.job_id, track_total: evt.track_total || job.total || 1 };
+        saveCompletedTrackToDevice(normalized);
+      }
+    }
+  }
+
+  // Live jobs via SSE + resilient sync
+  async function loadJobs(preserveSeq = false) {
+    try {
+      const r = await fetch("/api/jobs");
+      if (!r.ok) return;
+      const d = await r.json();
+      const next = {};
+      for (const j of d.jobs) {
+        const prev = state.jobs[j.job_id];
+        j._seq = preserveSeq && prev?._seq ? prev._seq : seqCounter++;
+        next[j.job_id] = j;
+        if (preserveSeq) processCompletedTracksForAutoSave(j);
+      }
+      state.jobs = next;
+      renderJobs();
+      syncBackgroundGuards();
+    } catch (_) {}
+  }
+
+  // Keep syncing every 4s while any job is active (works even if SSE drops in background tabs)
+  setInterval(() => {
+    if (hasActiveJobs()) loadJobs(true);
+  }, 4000);
+
+  // Immediately catch up & reconnect SSE when user switches back to the tab
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      loadJobs(true);
+      if (!activeEventSource || activeEventSource.readyState === EventSource.CLOSED) {
+        connectSSE();
+      }
+    }
+  });
+  window.addEventListener("focus", () => {
+    if (hasActiveJobs()) loadJobs(true);
+  });
+
+  // Warn before accidentally closing a tab mid-download
+  window.addEventListener("beforeunload", (e) => {
+    if (hasActiveJobs()) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
 
   function renderJobs() {
     const list = Object.values(state.jobs);
@@ -712,8 +799,14 @@
   }
 
   let seqCounter = 1;
+  let sseRetryTimer = null;
   function connectSSE() {
+    clearTimeout(sseRetryTimer);
+    if (activeEventSource) {
+      try { activeEventSource.close(); } catch (_) {}
+    }
     const es = new EventSource("/api/events");
+    activeEventSource = es;
     es.onmessage = (e) => {
       try {
         const data = JSON.parse(e.data);
@@ -721,6 +814,7 @@
           data.job._seq = seqCounter++;
           state.jobs[data.job.job_id] = data.job;
           renderJobs();
+          syncBackgroundGuards();
         } else if (data.type === "track_progress") {
           let job = state.jobs[data.job_id];
           if (!job) {
@@ -757,19 +851,24 @@
               }
             }
             renderJobs();
+            syncBackgroundGuards();
           }
         } else if (data.type === "job_done" && data.job) {
           const prevSeq = state.jobs[data.job.job_id]?._seq || seqCounter++;
           data.job._seq = prevSeq;
           state.jobs[data.job.job_id] = data.job;
+          processCompletedTracksForAutoSave(data.job);
           renderJobs();
+          syncBackgroundGuards();
           loadLibraryCount();
         }
       } catch (_) {}
     };
     es.onerror = () => {
-      es.close();
-      setTimeout(connectSSE, 3000);
+      try { es.close(); } catch (_) {}
+      activeEventSource = null;
+      clearTimeout(sseRetryTimer);
+      sseRetryTimer = setTimeout(connectSSE, 2000);
     };
   }
 
