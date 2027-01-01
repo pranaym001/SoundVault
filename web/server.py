@@ -317,7 +317,9 @@ async def api_download(req: DownloadRequest) -> dict[str, Any]:
                 and existing_job.get("format") == fmt_key
                 and str(existing_job.get("quality")) == qual_key
             ):
-                return {"job_id": existing_id, "status": "already_running"}
+                snap = dict(existing_job)
+                snap["tracks"] = dict(existing_job.get("tracks") or {})
+                return {"job_id": existing_id, "status": "already_running", "job": snap}
 
     job_id = uuid.uuid4().hex[:10]
     cancel_event = threading.Event()
@@ -379,6 +381,14 @@ async def api_download(req: DownloadRequest) -> dict[str, Any]:
             job["status"] = "running"
             if evt.get("stage") == "resolving":
                 job["message"] = evt.get("message", "")
+            elif evt.get("stage") == "playlist_resolved":
+                if evt.get("playlist_title"):
+                    job["title"] = evt["playlist_title"]
+                if evt.get("platform"):
+                    job["platform"] = evt["platform"]
+                if evt.get("track_total"):
+                    job["total"] = int(evt["track_total"])
+                job["message"] = evt.get("message", "")
             else:
                 if evt.get("path") and not evt.get("rel_path"):
                     try:
@@ -429,7 +439,7 @@ async def api_download(req: DownloadRequest) -> dict[str, Any]:
                 _CANCEL_EVENTS.pop(job_id, None)
 
     threading.Thread(target=worker, daemon=True).start()
-    return {"job_id": job_id, "status": "started"}
+    return {"job_id": job_id, "status": "started", "job": initial_job}
 
 
 @app.post("/api/jobs/{job_id}/cancel")

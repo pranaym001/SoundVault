@@ -582,10 +582,38 @@
       });
       const data = await res.json();
       if (!res.ok) return showToast(data.detail || "Could not start download.");
+
+      // Show the Download Queue card IMMEDIATELY without waiting for SSE (critical on cloud/Vercel)
+      if (data.job_id) {
+        const incomingJob = data.job || {
+          job_id: data.job_id,
+          url,
+          platform: state.preview?.platform || "generic",
+          title: (usePreviewSelection && state.preview?.title) || state.preview?.title || url,
+          format: state.audioFormat.toUpperCase(),
+          quality: state.quality,
+          status: "queued",
+          tracks: {},
+          total: body.selected_indices ? body.selected_indices.length : (state.preview?.track_count || 1),
+          completed: 0,
+          skipped: 0,
+          failed: 0,
+          message: "Starting download...",
+        };
+        const prevSeq = state.jobs[data.job_id]?._seq;
+        incomingJob._seq = prevSeq || seqCounter++;
+        state.jobs[data.job_id] = state.jobs[data.job_id]
+          ? mergeJobState(state.jobs[data.job_id], incomingJob)
+          : incomingJob;
+        renderJobs();
+        syncBackgroundGuards();
+      }
+
       if (data.status === "already_running") {
         showToast("Already downloading in your queue!");
       } else if (state.isCloud && state.localDirHandle) {
-        showToast(`Saving every song directly into "${state.localDirHandle.name}" — no per-song popups!`);
+        const cloudNote = body.concurrency > 5 ? " (Cloud runs 5 at a time for stability.)" : "";
+        showToast(`Saving directly into "${state.localDirHandle.name}"!${cloudNote}`);
       } else if (state.isCloud) {
         showToast("Browser blocked direct folder access — use 'Download All (.ZIP)' to save the whole playlist in 1 click!");
       } else {
@@ -607,8 +635,15 @@
   });
 
   $("clearJobsBtn").addEventListener("click", async () => {
-    await fetch("/api/jobs/completed", { method: "DELETE" });
-    await loadJobs();
+    await fetch("/api/jobs/completed", { method: "DELETE" }).catch(() => {});
+    for (const [jid, j] of Object.entries(state.jobs)) {
+      if (j.status !== "queued" && j.status !== "running") {
+        delete state.jobs[jid];
+      }
+    }
+    renderJobs();
+    syncBackgroundGuards();
+    await loadJobs(true, false);
   });
 
   // Background-tab resilience: live tab title, Web Lock, periodic sync & auto-save catch-up
@@ -662,20 +697,76 @@
     }
   }
 
-  // Live jobs via SSE + resilient sync
-  async function loadJobs(preserveSeq = false) {
+  // Merge helper so a stale or empty snapshot from another cloud container never wipes live progress
+  const STAGE_RANK = { queued: 0, metadata: 1, searching: 2, downloading: 3, converting: 4, tagging: 5, skipped: 6, completed: 6, error: 6, cancelled: 6 };
+
+  function mergeJobState(prev, incoming) {
+    if (!prev) return incoming;
+    const prevTracks = prev.tracks || {};
+    const incTracks = incoming.tracks || {};
+    const mergedTracks = { ...prevTracks };
+    for (const [k, evt] of Object.entries(incTracks)) {
+      const old = mergedTracks[k];
+      if (!old) {
+        mergedTracks[k] = evt;
+      } else {
+        const oldRank = STAGE_RANK[old.stage] ?? 0;
+        const newRank = STAGE_RANK[evt.stage] ?? 0;
+        if (newRank > oldRank || (newRank === oldRank && (evt.percent || 0) >= (old.percent || 0))) {
+          mergedTracks[k] = evt;
+        }
+      }
+    }
+    const vals = Object.values(mergedTracks);
+    const prevTerminal = prev.status === "done" || prev.status === "error" || prev.status === "cancelled";
+    const incTerminal = incoming.status === "done" || incoming.status === "error" || incoming.status === "cancelled";
+    const titleIsUrl = (t) => !t || /^https?:\/\//i.test(t);
+    return {
+      ...prev,
+      ...incoming,
+      _seq: prev._seq || incoming._seq || seqCounter++,
+      title: !titleIsUrl(incoming.title) ? incoming.title : (!titleIsUrl(prev.title) ? prev.title : (incoming.title || prev.title)),
+      platform: incoming.platform && incoming.platform !== "generic" ? incoming.platform : (prev.platform || incoming.platform),
+      status: incTerminal ? incoming.status : (prevTerminal ? prev.status : (incoming.status === "running" || prev.status === "running" ? "running" : incoming.status)),
+      tracks: mergedTracks,
+      total: Math.max(prev.total || 1, incoming.total || 1, vals.length ? Math.max(...vals.map((t) => t.track_total || 1)) : 1),
+      completed: vals.length ? vals.filter((t) => t.stage === "completed").length : Math.max(prev.completed || 0, incoming.completed || 0),
+      skipped: vals.length ? vals.filter((t) => t.stage === "skipped").length : Math.max(prev.skipped || 0, incoming.skipped || 0),
+      failed: vals.length ? vals.filter((t) => t.stage === "error").length : Math.max(prev.failed || 0, incoming.failed || 0),
+    };
+  }
+
+  let renderJobsTimer = null;
+  function scheduleRenderJobs() {
+    if (renderJobsTimer) return;
+    renderJobsTimer = setTimeout(() => {
+      renderJobsTimer = null;
+      renderJobs();
+    }, 120);
+  }
+
+  // Live jobs via SSE + resilient sync (merges instead of wiping active cards on cloud containers)
+  async function loadJobs(preserveSeq = false, replace = false) {
     try {
       const r = await fetch("/api/jobs");
       if (!r.ok) return;
       const d = await r.json();
-      const next = {};
-      for (const j of d.jobs) {
-        const prev = state.jobs[j.job_id];
-        j._seq = preserveSeq && prev?._seq ? prev._seq : seqCounter++;
-        next[j.job_id] = j;
-        if (preserveSeq) processCompletedTracksForAutoSave(j);
+      const jobsList = Array.isArray(d.jobs) ? d.jobs : [];
+      if (replace) {
+        const next = {};
+        for (const j of jobsList) {
+          j._seq = preserveSeq && state.jobs[j.job_id]?._seq ? state.jobs[j.job_id]._seq : seqCounter++;
+          next[j.job_id] = j;
+        }
+        state.jobs = next;
+      } else {
+        for (const j of jobsList) {
+          const prev = state.jobs[j.job_id];
+          if (!prev) j._seq = seqCounter++;
+          state.jobs[j.job_id] = prev ? mergeJobState(prev, j) : j;
+          if (preserveSeq) processCompletedTracksForAutoSave(state.jobs[j.job_id]);
+        }
       }
-      state.jobs = next;
       renderJobs();
       syncBackgroundGuards();
     } catch (_) {}
@@ -811,8 +902,9 @@
       try {
         const data = JSON.parse(e.data);
         if (data.type === "job_update" && data.job) {
-          data.job._seq = seqCounter++;
-          state.jobs[data.job.job_id] = data.job;
+          const prev = state.jobs[data.job.job_id];
+          if (!prev) data.job._seq = seqCounter++;
+          state.jobs[data.job.job_id] = prev ? mergeJobState(prev, data.job) : data.job;
           renderJobs();
           syncBackgroundGuards();
         } else if (data.type === "track_progress") {
@@ -820,7 +912,7 @@
           if (!job) {
             job = {
               job_id: data.job_id,
-              title: data.event?.title || "Download",
+              title: data.event?.playlist_title || data.event?.title || "Download",
               platform: data.event?.platform || "generic",
               format: state.audioFormat.toUpperCase(),
               quality: state.quality,
@@ -840,6 +932,13 @@
             const evt = data.event;
             if (evt.stage === "resolving") {
               job.message = evt.message;
+              scheduleRenderJobs();
+            } else if (evt.stage === "playlist_resolved") {
+              if (evt.playlist_title) job.title = evt.playlist_title;
+              if (evt.platform) job.platform = evt.platform;
+              if (evt.track_total) job.total = Math.max(job.total || 1, evt.track_total);
+              job.message = evt.message || job.message;
+              renderJobs();
             } else {
               job.tracks[String(evt.track_index || 0)] = evt;
               job.total = Math.max(job.total || 1, evt.track_total || 1);
@@ -848,16 +947,18 @@
               job.failed = Object.values(job.tracks).filter((t) => t.stage === "error").length;
               if (state.isCloud && (evt.stage === "completed" || evt.stage === "skipped") && evt.rel_path) {
                 saveCompletedTrackToDevice(evt);
+                renderJobs();
+              } else {
+                scheduleRenderJobs();
               }
             }
-            renderJobs();
             syncBackgroundGuards();
           }
         } else if (data.type === "job_done" && data.job) {
-          const prevSeq = state.jobs[data.job.job_id]?._seq || seqCounter++;
-          data.job._seq = prevSeq;
-          state.jobs[data.job.job_id] = data.job;
-          processCompletedTracksForAutoSave(data.job);
+          const prev = state.jobs[data.job.job_id];
+          if (!prev) data.job._seq = seqCounter++;
+          state.jobs[data.job.job_id] = prev ? mergeJobState(prev, data.job) : data.job;
+          processCompletedTracksForAutoSave(state.jobs[data.job.job_id]);
           renderJobs();
           syncBackgroundGuards();
           loadLibraryCount();

@@ -503,6 +503,9 @@ def _resolve_target_folder(options: DownloadOptions, playlist: PlaylistInfo | No
 
 def _build_ffmpeg_args(options: DownloadOptions, fmt: str) -> list[str]:
     args: list[str] = []
+    if IS_CLOUD:
+        # Prevent multiple FFmpeg encoders from oversubscribing a 1-vCPU cloud container
+        args.extend(["-threads", "1"])
     if options.sample_rate:
         args.extend(["-ar", str(options.sample_rate)])
     if options.normalize_audio:
@@ -921,7 +924,24 @@ def download_playlist_or_track(
     target_dir = _resolve_target_folder(opts, playlist)
     results: list[dict[str, Any]] = []
     total = len(tracks)
-    workers = max(1, min(int(opts.concurrency or 2), MAX_CONCURRENCY))
+    requested_workers = max(1, min(int(opts.concurrency or 2), MAX_CONCURRENCY))
+    # Vercel Hobby containers have 1 vCPU / 2 GB RAM: running 20-50 FFmpeg encoders at once causes OOM crashes
+    workers = min(requested_workers, 5) if IS_CLOUD else requested_workers
+
+    if progress_cb:
+        progress_cb({
+            "job_id": jid,
+            "stage": "playlist_resolved",
+            "percent": 4,
+            "playlist_title": playlist.title,
+            "platform": playlist.platform,
+            "track_total": total,
+            "message": f"Queued {total} track{'s' if total != 1 else ''}" + (
+                f" (running {workers} at a time on cloud server to prevent crashes)..."
+                if IS_CLOUD and requested_workers > workers
+                else f" ({workers} parallel)..."
+            ),
+        })
 
     if total == 1 or workers == 1:
         for i, track in enumerate(tracks):
